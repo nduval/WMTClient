@@ -4603,6 +4603,43 @@ class WMTClient {
                 this.connection.connect();
             }
         });
+
+        this.installViewportGuard();
+    }
+
+    // The page itself must never stay scrolled: only the output pane scrolls.
+    // Mobile browsers scroll the DOCUMENT to keep a focused input above the
+    // keyboard (or because the page was briefly taller than the screen while the
+    // address bar showed); with body overflow:hidden the player can't scroll back,
+    // so the top menu bar stays hidden ("header disappeared" on phones). Reset the
+    // document scroll whenever the on-screen keyboard is NOT open — never while it
+    // is, because on iOS that scroll is what keeps the input above the keyboard.
+    // "Keyboard open" is measured (visible viewport much shorter than the window),
+    // not inferred from focus: Android's Back button hides the keyboard but leaves
+    // focus in the command box, which is exactly the stuck-header state.
+    installViewportGuard() {
+        const keyboardOpen = () => {
+            const vv = window.visualViewport;
+            if (vv) return (window.innerHeight - vv.height) > 80;
+            const el = document.activeElement;   // no visualViewport: fall back to focus
+            return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+        };
+        const reset = () => {
+            const se = document.scrollingElement || document.documentElement;
+            if ((window.scrollY || se.scrollTop) && !keyboardOpen()) {
+                window.scrollTo(0, 0);
+                se.scrollTop = 0;
+            }
+        };
+        window.addEventListener('scroll', reset, { passive: true });
+        // Keyboard closing = focus leaving the input; wait for the browser's own
+        // relayout to finish before resetting.
+        document.addEventListener('focusout', () => setTimeout(reset, 150));
+        if (window.visualViewport) {
+            window.visualViewport.addEventListener('resize', () => setTimeout(reset, 50));
+        }
+        window.addEventListener('orientationchange', () => setTimeout(reset, 300));
+        window.addEventListener('pageshow', reset);
     }
 
     handleInputKeydown(e) {

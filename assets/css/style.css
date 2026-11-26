@@ -25,12 +25,28 @@
     padding: 0;
 }
 
+/* The app is a fixed, non-scrolling page: header on top, output in the middle
+   (the only scroller), input at the bottom. Size it to the VISIBLE viewport.
+   100vh on mobile = the height with the address bar hidden, so while the bar
+   shows the page is taller than the screen; the browser then scrolls the
+   document (keyboard/focus), the header slides off the top, and overflow:hidden
+   means the player can't scroll it back. dvh tracks the visible height; vh stays
+   as the fallback for old browsers. The JS viewport guard (app.js
+   installViewportGuard) resets any leftover document scroll. */
+html {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+}
+
 body {
     font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
     background: var(--bg-dark);
     color: var(--text-color);
     height: 100vh;
+    height: 100dvh;
     overflow: hidden;
+    overscroll-behavior: none;
 }
 
 /* Layout */
@@ -38,6 +54,7 @@ body {
     display: flex;
     flex-direction: column;
     height: 100vh;
+    height: 100dvh;
 }
 
 /* Header */
