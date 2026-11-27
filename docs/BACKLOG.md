@@ -5,7 +5,12 @@
 > conversation MUST match this file. Born from the Phase-3 confusion: "step 1
 > shipped" read as "Phase 3 shipped" weeks later. If it's not DONE here, it's not done.
 
-## GATED 2026-11-27, ⏳ DEPLOY AWAITING NATHAN'S RESTART OK — Wizard auto-`biff` on reattach (MUD mail)
+## SHIPPED 2d4bf7d 2026-11-27 (deployed 18:41:35Z) — Wizard auto-`biff` on reattach (MUD mail)
+- Deploy: 5 live chars, 3 RESTORE_BRIDGE_RESUME + 2 RESTORE_SKIP_ACTIVE, 0 password_fail; deployed
+  server.js has the helper (grep 7 markers). LIVE PROOF on real 3K: Crolack (wizard) SESSION_RESUME
+  18:41:46 → REATTACH_BIFF via=resume 18:41:49 → MUD replied only with his prompt `[~]` (no mail, no
+  error) — so `biff` is valid for wizards and the MIP in-game proof held right after a restart.
+  ⚠ GitHub push failed again (credential expired, pre-existing since 5825ab1) — commit is local only.
 - Wizards stay logged in 24/7; a MUD-mail arrival prints ONE alert line, missed if no browser is
   attached. 3K's `biff` prints nothing when there's no mail, so server.js now sends `biff` once when a
   WIZARD's browser re-attaches to an already-live session: same-token resume (`via=resume`), rekey /
