@@ -1707,6 +1707,12 @@ function detectMudEvents(session, rawLine) {
       if (p.event === 'password_fail') {
         session._nameCaptured = false;
       }
+      // Login-prompt timestamp for the wizard reattach biff — set on EVERY
+      // name/password prompt, deliberately NOT gated on _nameCaptured (which keeps
+      // _atNamePrompt false after a captured login, so it can't prove "in game").
+      if (p.atNamePrompt === true || p.event === 'password_prompt') {
+        session._lastLoginPromptAt = Date.now();
+      }
 
       // Guard: don't re-set _atNamePrompt if a name was already captured
       // in this login cycle. Guest accounts (no password) hit this: the
@@ -5947,6 +5953,59 @@ function mudSendExpanded(session, ec) {
 }
 
 /**
+ * Wizard mail check on REATTACH (2026-11-27). Wizards are kept logged in 24/7, so a
+ * MUD-mail arrival fires its one alert line while no browser may be attached and is
+ * missed. 3K's `biff` prints NOTHING when there is no new mail, so sending it whenever
+ * a wizard's browser re-attaches to an ALREADY-LIVE MUD session (same-token resume,
+ * rekey/new device, bridge resume after a deploy) re-surfaces new mail and is invisible
+ * otherwise. NEVER on a fresh login (no hook on that path), never for non-wizards, never
+ * into a name/password prompt (bug_mip_fired_into_name_prompt), and debounced so a
+ * reconnect storm sends it at most once per REATTACH_BIFF_DEBOUNCE_MS. Every condition
+ * is re-checked when the delayed send fires.
+ */
+// Env override exists only so the sandbox test fits the gate's 60s per-suite cap.
+const REATTACH_BIFF_DELAY_MS = parseInt(process.env.WMT_REATTACH_BIFF_DELAY_MS, 10) || 3000;
+const REATTACH_BIFF_RETRY_MS = 10000;
+const REATTACH_BIFF_DEBOUNCE_MS = 60000;
+function reattachBiffBlocker(session) {
+  if (!session.isWizard) return 'not_wizard';
+  if (!session.wsClients || session.wsClients.size === 0) return 'no_browser';
+  if (!session.mudSocket || session.mudSocket.destroyed || !session.mudSocket.writable) return 'mud_not_connected';
+  if (session._atNamePrompt) return 'name_prompt';
+  if (session._eagerAtPasswordPrompt && (Date.now() - (session._eagerAtPasswordPromptAt || 0)) < 120000) return 'password_prompt';
+  // Positive in-game proof: a MIP frame from the MUD NEWER than the last login prompt
+  // (or fresh/closed socket). _actualMudChar alone is not enough — it survives a MUD
+  // reconnect, and _nameCaptured stops _atNamePrompt re-arming after a captured login.
+  if (!((session._lastMipAt || 0) > (session._lastLoginPromptAt || 0))) return 'not_in_game';
+  return null;
+}
+function scheduleReattachBiff(session, via, attempt = 1) {
+  if (!session || !session.isWizard) return;
+  if (session._reattachBiffTimer) return;                                   // one already pending
+  if (Date.now() - (session._reattachBiffAt || 0) < REATTACH_BIFF_DEBOUNCE_MS) return;
+  session._reattachBiffTimer = setTimeout(() => {
+    session._reattachBiffTimer = null;
+    const blocker = reattachBiffBlocker(session);
+    if (blocker) {
+      console.log(`[biff] Skipped reattach biff for ${effectiveCharName(session)} via=${via} attempt=${attempt}: ${blocker}`);
+      // After a restart no MIP frame may have arrived yet; the client's resume
+      // re-enables MIP, so give the in-game proof one more chance.
+      if (blocker === 'not_in_game' && attempt === 1) scheduleReattachBiff(session, via, 2);
+      return;
+    }
+    session._reattachBiffAt = Date.now();
+    session.mudSocket.write('biff\r\n');
+    writeSessionLog(session, 'input', { cmd: 'biff', src: 'reattach_biff' });
+    logSessionEvent('REATTACH_BIFF', {
+      token: session.token ? session.token.substring(0, 8) : null,
+      user: session.userId,
+      char: effectiveCharName(session),
+      via
+    });
+  }, attempt === 1 ? REATTACH_BIFF_DELAY_MS : REATTACH_BIFF_RETRY_MS);
+}
+
+/**
  * Dead-reckon the current room when MIP reports a room NAME + exits but NO vnum
  * (Mahjongg, Aegis). Thin wrapper: builds a map accessor from the SQLite statements +
  * the session's reckon state, delegates to the pure, unit-tested reckonRoom() in
@@ -6140,6 +6199,9 @@ function dispatchMapUpdate(session, force) {
  * Parse MIP message and send updates to client
  */
 function parseMipMessage(session, msgType, msgData) {
+  // In-game evidence for the wizard reattach biff: the MUD only sends MIP frames
+  // after a successful 3klient handshake, which is dropped at name/password prompts.
+  session._lastMipAt = Date.now();
   let updated = false;
   const mipStats = session.mipStats;
 
@@ -7492,6 +7554,9 @@ function connectToMud(session) {
     // Confirmed bug 2026-05-06 with beowulf at name prompt.
     const mudLoggedIn = !!session._actualMudChar;
     const wasResumed = bridgeResumed && mudLoggedIn;
+    // A socket the bridge did NOT hold starts at the login prompt → not in game
+    // until a fresh MIP frame proves otherwise (wizard reattach biff).
+    if (!bridgeResumed) session._lastLoginPromptAt = Date.now();
     console.log(`${wasResumed ? 'Resumed' : 'Connected to'} MUD: ${session.targetHost}:${session.targetPort}${BRIDGE_URL ? ' (via bridge)' : ''}${bridgeResumed && !mudLoggedIn ? ' [bridge had socket but MUD at name prompt — fresh login flow]' : ''}`);
     writeSessionLog(session, 'mud_connect', { host: session.targetHost, port: session.targetPort, resumed: wasResumed, bridgeResumed: bridgeResumed, mudLoggedIn: mudLoggedIn });
     logSessionEvent('MUD_LINK_GAINED', {
@@ -7600,6 +7665,9 @@ function connectToMud(session) {
       sendToClient(session, { type: 'session_resumed', mudConnected: true, variables: session.variables || {} });
       // Replay chat history so ChatMon has previous messages
       replayChatBuffer(session);
+      // Browser reattached via bridge resume (e.g. after a deploy) to a logged-in
+      // char → wizard mail check. No-op for restore-without-browser (no_browser).
+      scheduleReattachBiff(session, 'bridge_resume');
     }
   });
 
@@ -7618,6 +7686,9 @@ function connectToMud(session) {
     // journalctl event — flag setting is idempotent.
     if (text.includes('Enter your character name') && !session._nameCaptured) {
       session._atNamePrompt = true;
+    }
+    if (text.includes('Enter your character name') || text.includes('What is your name') || text.includes('Password:')) {
+      session._lastLoginPromptAt = Date.now();   // wizard reattach biff: not in game
     }
     if (text.includes('Password:') && session._loginAuditPending) {
       session._loginAuditAtPasswordPrompt = true;
@@ -7685,6 +7756,7 @@ function connectToMud(session) {
     // through fresh auth and may legitimately need to capture again.
     session._eagerAtPasswordPrompt = false;
     session._passwordPromptNoticeSent = false;
+    session._lastLoginPromptAt = Date.now();   // socket gone → not in game (reattach biff)
     session._suppressionPassword = null;
     session._suppressionExpiresAt = 0;
     // Don't send misleading messages during server restart — browser already got notified
@@ -7913,6 +7985,9 @@ wss.on('connection', (ws, req) => {
               // Replay ChatMon buffer (clear first so reconnect doesn't duplicate)
               replayChatBuffer(session, ws);
 
+              // Wizard reattached to a live session (new device / rekey) → check mail.
+              if (oldMudConnected) scheduleReattachBiff(session, 'rekey');
+
               authenticated = true;
               return;  // Skip normal session creation/resume
             }
@@ -8023,6 +8098,9 @@ wss.on('connection', (ws, req) => {
             // Replay ChatMon buffer so chat history survives refresh
             // Clear first so reconnect after deploy doesn't duplicate
             replayChatBuffer(session, ws);
+
+            // Wizard reattached to a live session (reconnect / second device) → check mail.
+            if (mudConnected) scheduleReattachBiff(session, 'resume');
 
           } else {
             // Create new session

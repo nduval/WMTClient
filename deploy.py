@@ -730,6 +730,12 @@ def run_test_suites(only_scripts=None):
         # a fresh login otherwise fires them into the prompt → "Invalid character
         # in position N" → broken login). elminster 2026-06-14. Negative-controlled.
         ('MipNamePromptGuard', 'test_mip_nameprompt_guard.js'),
+        # Wizard reattach mail check (2026-11-27): when a WIZARD's browser re-attaches to
+        # an already-live logged-in session (resume / rekey / bridge resume), the server
+        # sends `biff` once (3K prints nothing when there's no mail). Never on a fresh
+        # login, for non-wizards, into a name prompt, or twice in a reconnect storm.
+        # Negative-controlled (T2/T5 fail on the pre-fix server).
+        ('WizardReattachBiff', 'test_wizard_reattach_biff.js'),
         # Server-side #event dispatch (RECEIVED INPUT) — Phase 1 of the single-owner
         # variable model. Proves the server fires input-reset events on its own side so
         # $idle resets where the ticker lives (was: reset ran only in the browser and lost
@@ -809,7 +815,9 @@ def run_test_suites(only_scripts=None):
             shell=True, capture_output=True, text=True, timeout=60
         )
         if result.returncode == 124:
-            details.append((label, script, 0, 0, 'TIMEOUT'))
+            # failed=1: a timed-out suite MUST block (it used to record 0 failed, so
+            # unexpected_failures stayed 0 and the gate printed "All N tests passed").
+            details.append((label, script, 0, 1, 'TIMEOUT'))
             failure_output[label] = (result.stdout or '') + '\n(timed out after 60s)'
             total_failed += 1
             continue

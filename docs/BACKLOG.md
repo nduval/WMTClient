@@ -5,6 +5,35 @@
 > conversation MUST match this file. Born from the Phase-3 confusion: "step 1
 > shipped" read as "Phase 3 shipped" weeks later. If it's not DONE here, it's not done.
 
+## GATED 2026-11-27, ⏳ DEPLOY AWAITING NATHAN'S RESTART OK — Wizard auto-`biff` on reattach (MUD mail)
+- Wizards stay logged in 24/7; a MUD-mail arrival prints ONE alert line, missed if no browser is
+  attached. 3K's `biff` prints nothing when there's no mail, so server.js now sends `biff` once when a
+  WIZARD's browser re-attaches to an already-live session: same-token resume (`via=resume`), rekey /
+  new device (`via=rekey`), browser-driven bridge resume after a deploy (`via=bridge_resume`).
+  Journal: `REATTACH_BIFF`; skips log `[biff] Skipped reattach biff … : <reason>`; JSONL input
+  `{cmd:'biff', src:'reattach_biff'}`. Helper `scheduleReattachBiff` / `reattachBiffBlocker`.
+- Guards: `session.isWizard`; a browser attached; socket writable; not `_atNamePrompt`, not at a
+  password prompt; and POSITIVE in-game proof — a MIP frame (`_lastMipAt`, stamped in
+  parseMipMessage) newer than `_lastLoginPromptAt` (stamped on EVERY name/password prompt incl. eager
+  chunk detection, on a non-bridge-held connect, and on MUD close). `_actualMudChar` alone was proven
+  unsafe: it survives a MUD reconnect and `_nameCaptured` stops `_atNamePrompt` re-arming, so a
+  "logged-in" char could be at the name prompt and `biff` would be typed as a name (test T7 on an
+  `_actualMudChar`-only variant: mock replied `Password:`). 3s delay (env `WMT_REATTACH_BIFF_DELAY_MS`
+  for tests), one retry at +10s if MIP hasn't arrived yet (post-restart), 60s debounce per session.
+- Gate `WizardReattachBiff` (test_wizard_reattach_biff.js) 7/7; negative control: pre-fix server
+  5 FAIL, `_actualMudChar`-only variant fails T7. Full gate 1380/1380.
+- ALSO FIXED (deploy.py): a gate suite that TIMED OUT was recorded with failed=0, so it never blocked
+  and the summary said "All N tests passed" (exposed by this suite's first 60s overrun).
+- ⚠ Trade-off, NOT resolved: `isWizard` on auth comes from app.php, which sets it TRUE for every
+  character of an admin account (app.php:32). So Nathan's player chars (beowulf, lestat…) are treated
+  as wizards here, same as for the FTP editor. The per-char DB flag `characters.is_wizard` is 0 for
+  ALL of Nathan's chars incl. elminster, so it can't be used instead without fixing that data. If
+  `biff` isn't a player command on 3K, his player chars would see one `What?`-style line per reattach.
+- NOT covered: wizards with MIP disabled never get biff (no in-game proof); restore-without-browser
+  sends nothing (by design — the later browser attach does); real-3K behaviour of `biff` output and of
+  MIP frames after a resume's 3klient is unverified in the sandbox (mock). ⏳ live confirm =
+  journal `REATTACH_BIFF` for a wizard reattach, and no `Skipped … not_in_game` on a normal one.
+
 ## SHIPPED 976df27 2026-10-31 — Android "app" title/URL bar covering the header (PWA manifest)
 - A mobile user (screenshot cover.jpg): installed-app view shows Chrome's title + URL + menu bar over
   the top of the page, hiding the header buttons. Cause: no web app manifest existed at all, so the
