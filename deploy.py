@@ -730,6 +730,11 @@ def run_test_suites(only_scripts=None):
         # a fresh login otherwise fires them into the prompt → "Invalid character
         # in position N" → broken login). elminster 2026-06-14. Negative-controlled.
         ('MipNamePromptGuard', 'test_mip_nameprompt_guard.js'),
+        # LOGIN GATE (2026-12-12, mimic 12-10): at the MUD's name prompt only a character
+        # name reaches the MUD; other commands (typed, aliases, scripts) are held and sent
+        # once in game; a bare "What is your name:" re-prompt re-arms the gate. Negative-
+        # controlled (G1 fails on the pre-fix server).
+        ('LoginGate', 'test_login_gate.js'),
         # Wizard reattach mail check (2026-11-27): when a WIZARD's browser re-attaches to
         # an already-live logged-in session (resume / rekey / bridge resume), the server
         # sends `biff` once (3K prints nothing when there's no mail). Never on a fresh

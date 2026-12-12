@@ -1843,6 +1843,11 @@ function detectMudEvents(session, rawLine) {
         session._suppressionPassword = null;
         session._suppressionExpiresAt = 0;
       }
+      // In the game → send anything the login gate held back.
+      if (p.event === 'relink_complete' || p.event === 'welcome_fresh') {
+        session._atNamePrompt = false;
+        releaseLoginHeld(session, p.event);
+      }
 
       // One line can only be one event — stop scanning.
       return;
@@ -2264,7 +2269,8 @@ function serializeActiveSessions(includeChat) {
         // heal-gating keeps running through a deploy (conditions themselves reload
         // from the prefs DB at restore).
         mipCond: !!session._mipServerConditions,
-        actualMudChar: session._actualMudChar || null
+        actualMudChar: session._actualMudChar || null,
+        confirmedMudChar: session._confirmedMudChar || null   // login gate's in-game-proven name
       });
     }
   }
@@ -3106,6 +3112,9 @@ async function restorePersistentSessions() {
     }
     if (ps.actualMudChar) {
       session._actualMudChar = ps.actualMudChar;
+    }
+    if (ps.confirmedMudChar) {
+      session._confirmedMudChar = ps.confirmedMudChar;
     }
 
     // Phase 3 Step 5b: restore the MIP-condition delegation flag and reload the
@@ -5948,8 +5957,117 @@ function noteOutgoingMovement(session, ec) {
  */
 function mudSendExpanded(session, ec) {
   if (!session.mudSocket || session.mudSocket.destroyed) return;
+  // Login gate, server-side half: a server trigger/ticker/#delay must never type
+  // into the MUD's name prompt. Only the name the command gate just let through
+  // (or a known name) may reach it. See loginGateVerdict.
+  if (session._atNamePrompt && !loginGateNameAllowed(session, ec)) {
+    console.log(`[login-gate] dropped server-side command at name prompt for ${effectiveCharName(session)}: ${String(ec).substring(0, 40)}`);
+    writeSessionLog(session, 'login_gate', { action: 'drop_server', cmd: String(ec).substring(0, 80) });
+    return;
+  }
   noteOutgoingMovement(session, ec);
   session.mudSocket.write(processEscapes(ec) + '\r\n');
+}
+
+/**
+ * LOGIN GATE (2026-12-12). While the MUD sits at its NAME prompt, nothing but a
+ * character name may reach it. mimic 2026-12-10 13:54Z: the MUD was reconnected
+ * and waiting for a name; a typed "awake" (an alias → "wake;afk clear") went in as
+ * the name, was recorded as her character, and the next two resumes' MIP
+ * registration lines followed it ("Invalid character in position 29/17/12").
+ *
+ * At the name prompt a command is:
+ *   allowed — blank line, "guest", a KNOWN name (the WMT slot name, the last real
+ *             MUD character), or an unknown single word sent TWICE within 60s (so a
+ *             player whose MUD name differs from the slot label can still log in);
+ *   held    — anything else, typed or scripted. Up to LOGIN_HOLD_MAX commands are
+ *             kept for LOGIN_HOLD_MS and sent once we're in the game (welcome-back
+ *             line, fresh welcome, or the first MIP frame). One notice per prompt.
+ * Server-side triggers/tickers/delays are DROPPED at the name prompt (mudSendExpanded).
+ * Only the name prompt is gated: after the name is accepted the MUD may ask other
+ * login questions (create character? / press enter) that the player must answer.
+ */
+const LOGIN_HOLD_MAX = 10;
+const LOGIN_HOLD_MS = 120000;
+const LOGIN_CONFIRM_MS = 60000;
+function loginKnownNames(session) {
+  const names = new Set(['guest', 'new']);   // 'new' = 3K's create-a-character answer
+  if (session.characterName) names.add(String(session.characterName).trim().toLowerCase());
+  if (session._confirmedMudChar) names.add(session._confirmedMudChar);
+  return names;
+}
+function loginGateNameAllowed(session, cmd) {
+  const c = String(cmd || '').trim().toLowerCase();
+  if (!c) return true;
+  if (loginKnownNames(session).has(c)) return true;
+  return !!(session._loginGatePassName && session._loginGatePassName === c);
+}
+// 'allow' | 'hold'. Call only while session._atNamePrompt is true.
+function loginGateVerdict(session, data) {
+  const raw = String(data.command || '').trim();
+  if (!raw) return 'allow';
+  if (/^3klient(\s|$)/i.test(raw)) return 'allow';     // the MIP guard right after drops these
+  const c = raw.toLowerCase();
+  if (loginKnownNames(session).has(c)) return 'allow';
+  // The client's own auto-login name send (flagged) — e.g. a ?newchar registration
+  // name that differs from the slot label.
+  if (data.loginName && /^[a-z]{2,12}$/.test(c)) { session._loginGatePassName = c; return 'allow'; }
+  if (/^[a-z]{2,12}$/.test(c)) {
+    // Unknown name-shaped word: send it on the SECOND try (deliberate login as a
+    // character whose name differs from the slot label).
+    if (session._loginConfirmName === c && Date.now() - (session._loginConfirmAt || 0) < LOGIN_CONFIRM_MS) {
+      session._loginConfirmName = null;
+      session._loginGatePassName = c;     // let it through mudSendExpanded too
+      return 'allow';
+    }
+    session._loginConfirmName = c;
+    session._loginConfirmAt = Date.now();
+  }
+  return 'hold';
+}
+function holdForLogin(session, ws, data) {
+  if (!session._loginHeld) session._loginHeld = [];
+  session._loginHeld.push({ data: { ...data }, ws, at: Date.now() });
+  if (session._loginHeld.length > LOGIN_HOLD_MAX) session._loginHeld.shift();
+  const cmd = String(data.command || '').trim();
+  console.log(`[login-gate] held command at name prompt for ${effectiveCharName(session)}: ${cmd.substring(0, 40)}`);
+  writeSessionLog(session, 'login_gate', { action: 'hold', cmd: cmd.substring(0, 80) });
+  const nameLike = /^[a-z]{2,12}$/i.test(cmd);
+  if (!session._loginHoldNoticeSent || nameLike) {
+    session._loginHoldNoticeSent = true;
+    const who = session.characterName ? ` as ${session.characterName}` : '';
+    sendToClient(session, {
+      type: 'system',
+      message: `Not logged in yet — the MUD is asking for your character name. "${cmd.substring(0, 40)}" will be sent once you're in${who}.` +
+        (nameLike ? ` (To log in as "${cmd}", send it again.)` : '')
+    });
+  }
+}
+function releaseLoginHeld(session, reason) {
+  session._loginHoldNoticeSent = false;
+  session._loginGatePassName = null;
+  session._loginConfirmName = null;
+  // The MUD accepted the login → remember the real character name (survives the
+  // slot label differing from it, e.g. StantonTheManton → bendover).
+  if (session._actualMudChar) session._confirmedMudChar = session._actualMudChar;
+  const held = session._loginHeld || [];
+  session._loginHeld = [];
+  const fresh = held.filter(h => Date.now() - h.at < LOGIN_HOLD_MS);
+  if (!fresh.length) return;
+  console.log(`[login-gate] releasing ${fresh.length} held command(s) for ${effectiveCharName(session)} via=${reason}`);
+  writeSessionLog(session, 'login_gate', { action: 'release', count: fresh.length, via: reason });
+  // Re-enter the normal command path one at a time, in order, after the current
+  // MUD line has finished processing.
+  setTimeout(() => {
+    for (const h of fresh) {
+      let target = (h.ws && h.ws.readyState === 1) ? h.ws : null;
+      if (!target && session.wsClients) {
+        for (const w of session.wsClients) { if (w.readyState === 1) { target = w; break; } }
+      }
+      if (!target) continue;
+      target.emit('message', JSON.stringify({ type: 'command', ...h.data }));
+    }
+  }, 0);
 }
 
 /**
@@ -6202,6 +6320,17 @@ function parseMipMessage(session, msgType, msgData) {
   // In-game evidence for the wizard reattach biff: the MUD only sends MIP frames
   // after a successful 3klient handshake, which is dropped at name/password prompts.
   session._lastMipAt = Date.now();
+  // MIP flows only in the game, so the captured name IS the real character —
+  // the login gate accepts it as a known name from now on.
+  if (session._actualMudChar && session._confirmedMudChar !== session._actualMudChar) {
+    session._confirmedMudChar = session._actualMudChar;
+  }
+  // A MIP frame also proves we're NOT at the name prompt — clear a stale flag and
+  // send anything the login gate held back.
+  if (session._atNamePrompt || (session._loginHeld && session._loginHeld.length)) {
+    session._atNamePrompt = false;
+    releaseLoginHeld(session, 'mip');
+  }
   let updated = false;
   const mipStats = session.mipStats;
 
@@ -7687,6 +7816,18 @@ function connectToMud(session) {
     if (text.includes('Enter your character name') && !session._nameCaptured) {
       session._atNamePrompt = true;
     }
+    // The MUD REJECTED the name and is asking again ("No record found…/Then try
+    // again", "Invalid character in position N", "That name is too long", each
+    // followed by a bare "What is your name: " prompt with no newline). That is a
+    // new name prompt even though a name was "captured" — re-arm, or everything
+    // after it (the resume's 3klient lines, the next typed command) is forwarded
+    // into the prompt. mimic 2026-12-10 13:54Z: a typed "awake" was captured as
+    // her name, and the re-prompt never re-armed. Anchored to a prompt at the very
+    // end of the chunk so in-game text can't trip it.
+    if (/(^|\n)What is your name:\s*$/.test(text)) {
+      session._nameCaptured = false;
+      session._atNamePrompt = true;
+    }
     if (text.includes('Enter your character name') || text.includes('What is your name') || text.includes('Password:')) {
       session._lastLoginPromptAt = Date.now();   // wizard reattach biff: not in game
     }
@@ -8452,6 +8593,16 @@ wss.on('connection', (ws, req) => {
               });
               break;
             }
+          }
+
+          // LOGIN GATE (2026-12-12, mimic 12-10): at the MUD's name prompt only a
+          // character name may go through; everything else is held until we're in
+          // the game. Runs BEFORE alias expansion so an alias can't type into the
+          // prompt either. See loginGateVerdict.
+          if (session._atNamePrompt && session.mudSocket && !session.mudSocket.destroyed &&
+              loginGateVerdict(session, data) === 'hold') {
+            holdForLogin(session, ws, data);
+            break;
           }
 
           // MIP-at-name-prompt guard: the client (re)enables MIP on a resume and

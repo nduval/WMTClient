@@ -915,7 +915,9 @@ class WMTClient {
                     } else {
                         this.appendOutput(`Sending character name to ${serverName}...`, 'system');
                     }
-                    this.connection.sendCommand(nameLower);
+                    // loginName: the server's login gate lets an auto-login name through
+                    // even when it isn't the slot name (new-character registration).
+                    this.connection.send('command', { command: nameLower, raw: false, loginName: true });
                     // Clear the newMudChar flag so it doesn't resend on reconnect
                     window.WMT_CONFIG.newMudChar = '';
                     // Remove the query parameter from URL without reload
@@ -1145,7 +1147,7 @@ class WMTClient {
                         if (charName) {
                             this._lastNameSentAt = Date.now();
                             this.appendOutput('Sending character name...', 'system');
-                            this.connection.sendCommand(charName.toLowerCase());
+                            this.connection.send('command', { command: charName.toLowerCase(), raw: false, loginName: true });
                         }
                     }, 500);
                 }

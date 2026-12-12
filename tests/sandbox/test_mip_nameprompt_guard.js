@@ -124,8 +124,12 @@ async function main() {
     if (dropped && !sawPwAfterMip) ok('T1: 3klient at name prompt DROPPED (not forwarded to MUD)');
     else bad('T1: 3klient dropped', `dropLog=${dropped} mockEchoedPassword=${sawPwAfterMip}`);
 
-    // T2: a non-MIP command at the name prompt still flows (mock replies 'Password:').
+    // T2: a non-MIP NAME at the name prompt still flows (mock replies 'Password:').
+    // Since the login gate (2026-12-12) an unknown name is held on the first send and
+    // goes through on the second (test_login_gate G6), so send it twice.
     const rawMark2 = cC.raw.length;
+    cC.send('command', { command: 'someguy' });
+    await sleep(500);
     cC.send('command', { command: 'someguy' });
     const flowed = await waitFor(() => cC.raw.slice(rawMark2).join('').includes('Password:'), 4000);
     if (flowed) ok('T2: non-MIP command still flows to the MUD at the name prompt');
