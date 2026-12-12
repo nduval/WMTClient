@@ -388,18 +388,78 @@ class WMTClient {
         }
     }
 
+    // Resilient GET for the web API (2026-12-12). Nathan's red "Failed to read
+    // script" lines at work: the web host's auth.log shows those requests arriving
+    // WITHOUT the login cookie (tagged `_sm_byp=` by something on the network) while
+    // his session was fine a second before and after. So a 401 is NOT proof the login
+    // is dead: ask auth.php?action=check (which also logs a CLIENT_REPORT line so
+    // these show up server-side) and retry if the session is alive. Network errors,
+    // 429/5xx and non-JSON replies are retried too. Never logs the user out itself.
+    // Returns { data } on success, or { data: null, why, authDead }.
+    async apiGetJson(path, what) {
+        const url = this.apiUrl(path);
+        let why = '', authDead = false, synced = false;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            why = '';
+            try {
+                const res = await fetch(url);
+                if (res.status === 401) {
+                    if (!synced) { synced = true; await this.syncCharacterSession(); }
+                    const alive = await this._checkWebSession('http_401', what);
+                    if (alive === false) { authDead = true; why = 'your web login has expired'; break; }
+                    why = 'the request reached the web server without your login cookie (your login is fine)';
+                } else if (res.status === 429 || res.status >= 500) {
+                    why = `the web server is busy (HTTP ${res.status})`;
+                } else {
+                    try { return { data: await res.json() }; }
+                    catch (e) { why = `unexpected response (HTTP ${res.status})`; }
+                }
+            } catch (e) {
+                why = 'network error — the web server did not respond';
+            }
+            if (attempt < 3) await new Promise(r => setTimeout(r, attempt === 1 ? 1500 : 4000));
+        }
+        if (!authDead) this._checkWebSession('gave_up: ' + why.slice(0, 40), what);
+        return { data: null, why, authDead };
+    }
+
+    // true / false = the web login is alive / dead; null = couldn't tell.
+    // The check request doubles as a server-side report (auth.php logs CLIENT_REPORT).
+    async _checkWebSession(reason, what) {
+        try {
+            const q = `api/auth.php?action=check&client_report=${encodeURIComponent(String(reason).slice(0, 60))}&what=${encodeURIComponent(String(what || '').slice(0, 60))}`;
+            const r = await fetch(this.apiUrl(q));
+            const d = await r.json();
+            return d && d.success ? !!d.logged_in : null;
+        } catch (e) { return null; }
+    }
+
+    // One-click recovery buttons for a failed load. Reload = what a hard refresh does;
+    // the game connection and running bots survive it (the page resumes the session),
+    // and if the web login really is gone the reload lands on the login screen.
+    _loadFailureActions(retryLabel, retryFn) {
+        const acts = [];
+        if (retryFn) acts.push({ label: retryLabel, run: retryFn });
+        acts.push({ label: 'Reload page', run: () => window.location.reload() });
+        return acts;
+    }
+
     async loadSettings() {
         try {
             // Load triggers
-            const triggersRes = await fetch(this.apiUrl('api/triggers.php?action=list'));
-            const triggersData = await triggersRes.json();
+            const loadFailed = [];
+            const getList = async (path, what) => {
+                const r = await this.apiGetJson(path, what);
+                if (!r.data) { loadFailed.push({ what, why: r.why }); return { success: false }; }
+                return r.data;
+            };
+            const triggersData = await getList('api/triggers.php?action=list', 'triggers');
             if (triggersData.success) {
                 this.triggers = triggersData.triggers || [];
             }
 
             // Load aliases
-            const aliasesRes = await fetch(this.apiUrl('api/aliases.php?action=list'));
-            const aliasesData = await aliasesRes.json();
+            const aliasesData = await getList('api/aliases.php?action=list', 'aliases');
             if (aliasesData.success) {
                 this.aliases = aliasesData.aliases || [];
                 // Migrate: fix matchType for aliases with TinTin++ wildcards
@@ -416,17 +476,21 @@ class WMTClient {
             }
 
             // Load tickers
-            const tickersRes = await fetch(this.apiUrl('api/tickers.php?action=list'));
-            const tickersData = await tickersRes.json();
+            const tickersData = await getList('api/tickers.php?action=list', 'tickers');
             if (tickersData.success) {
                 this.tickers = tickersData.tickers || [];
             }
 
             // Load classes
-            const classesRes = await fetch(this.apiUrl('api/classes.php?action=list'));
-            const classesData = await classesRes.json();
+            const classesData = await getList('api/classes.php?action=list', 'classes');
             if (classesData.success) {
                 this.classes = classesData.classes || [];
+            }
+            // Was silent: a failed list left the bots with no triggers and no message.
+            if (loadFailed.length) {
+                const whats = loadFailed.map(f => f.what).join(', ');
+                this.appendOutput(`Couldn't load your ${whats}: ${loadFailed[0].why}. Tried 3 times.`, 'error',
+                    { actions: this._loadFailureActions(null, null) });
             }
 
             // Load preferences
@@ -3990,13 +4054,14 @@ class WMTClient {
 
             line.innerHTML = html || '&nbsp;';
             // Optional one-click recovery action on a line (e.g. Retry a failed #read).
-            if (item.options.action && typeof item.options.action.run === 'function') {
+            const acts = item.options.actions || (item.options.action ? [item.options.action] : []);
+            for (const a of acts) {
+                if (!a || typeof a.run !== 'function') continue;
                 const btn = document.createElement('button');
                 btn.type = 'button';
                 btn.className = 'output-action';
-                btn.textContent = item.options.action.label || 'Retry';
-                const run = item.options.action.run;
-                btn.addEventListener('click', () => { btn.disabled = true; run(); });
+                btn.textContent = a.label || 'Retry';
+                btn.addEventListener('click', () => { btn.disabled = true; a.run(); });
                 line.appendChild(document.createTextNode(' '));
                 line.appendChild(btn);
             }
@@ -13242,54 +13307,18 @@ class WMTClient {
         const rootFile = this._readStack.length ? this._readStack[0] : filename;
         let pushed = false;
         try {
-            const url = this.apiUrl(`api/scripts.php?action=get&filename=${encodeURIComponent(filename)}`);
-            // Transient failures (2026-12-12, Nathan at work): a network blip, the web
-            // host's rate limit (429) or a 5xx/HTML error page made #read print a bare
-            // red "Failed to read script" and the only cure was a hard refresh. Retry
-            // those a few times with backoff before giving up; auth (401) keeps its
-            // own path below.
-            let res = null, data = null, why = '';
-            for (let attempt = 1; attempt <= 3; attempt++) {
-                why = '';
-                try {
-                    res = await fetch(url);
-                    if (res.status === 401) {   // session lost character selection: re-sync, retry once
-                        await this.syncCharacterSession();
-                        res = await fetch(url);
-                    }
-                    if (res.status === 429 || res.status >= 500) {
-                        why = `the web server is busy (HTTP ${res.status})`;
-                    } else {
-                        try { data = await res.json(); } catch (e) { why = `unexpected response (HTTP ${res.status})`; }
-                    }
-                } catch (e) {
-                    why = 'network error — the web server did not respond';
-                }
-                if (!why) break;
-                if (attempt < 3) await new Promise(r => setTimeout(r, attempt === 1 ? 1500 : 4000));
-            }
-            if (why) {
-                const fromMsg = calledFrom ? ` (from ${calledFrom})` : '';
-                this.appendOutput(`Failed to read script "${filename}"${fromMsg}: ${why}. Tried 3 times.`, 'error',
-                    { action: { label: `Retry ${rootFile}`, run: () => this.cmdRead([rootFile]) } });
+            const got = await this.apiGetJson(`api/scripts.php?action=get&filename=${encodeURIComponent(filename)}`, filename);
+            const fromMsg = calledFrom ? ` (from ${calledFrom})` : '';
+            if (!got.data) {
+                // No automatic logout any more: a 401 here was usually a request that lost
+                // its cookie on the way, and logging out destroyed a perfectly good login.
+                this.appendOutput(`Failed to read script "${filename}"${fromMsg}: ${got.why}.` + (got.authDead ? '' : ' Tried 3 times.'), 'error',
+                    { actions: this._loadFailureActions(got.authDead ? null : `Retry ${rootFile}`, got.authDead ? null : () => this.cmdRead([rootFile])) });
                 return;
             }
-
-            // Auth failure after the one retry = the session is dead (the
-            // laptop-sleep / reconnect "Failed to read script startup.tin,
-            // login required" jank). Don't strand the user with a red line that
-            // needs a manual hard refresh — route straight to the login prompt.
-            // logout() clears the dead session + cookie and navigates to
-            // index.php (same clean state a hard refresh reaches). Gated to AUTH
-            // failures so a genuinely missing file still shows a normal error.
-            if (res.status === 401 || /Authentication required|login required/i.test(data.error || '')) {
-                this.appendOutput('Session expired — taking you to the login screen…', 'error');
-                this.logout();
-                return;
-            }
+            const data = got.data;
 
             if (!data.success) {
-                const fromMsg = calledFrom ? ` (from ${calledFrom})` : '';
                 this.appendOutput(`Failed to read script "${filename}"${fromMsg}: ${data.error}`, 'error');
                 return;
             }
@@ -13354,7 +13383,7 @@ class WMTClient {
             this._bulkLoading = this._readStack.length > 0;
             const fromMsg = calledFrom ? ` (from ${calledFrom})` : '';
             this.appendOutput(`Failed to read script "${filename}"${fromMsg}: ${e && e.message ? e.message : 'unknown error'}`, 'error',
-                { action: { label: `Retry ${rootFile}`, run: () => this.cmdRead([rootFile]) } });
+                { actions: this._loadFailureActions(`Retry ${rootFile}`, () => this.cmdRead([rootFile])) });
             console.error(e);
         }
     }

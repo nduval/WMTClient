@@ -7,6 +7,11 @@
  *   R1  a transient failure (network error, then 503) is RETRIED and the script loads
  *   R2  three failures → one red line WITH a reason and a one-click Retry action that
  *       re-runs the top-level script
+ *   R4  a 401 while the web login is ALIVE (request lost its cookie — the `_sm_byp`
+ *       case in auth.log) is retried, never logs out, and reports CLIENT_REPORT
+ *   R5  a 401 with the login really dead: no auto-logout, error + Reload button
+ *   R6  page load: a failed trigger list no longer aborts the rest (aliases still
+ *       load) and shows an error with Reload (was silent)
  *   R3  a nested #read that fails before loading must NOT pop the parent off the read
  *       stack (it used to → the rest of the parent ran unbatched: hundreds of saves)
  *
@@ -39,7 +44,7 @@ function load(fetchImpl) {
   c.appendOutput = (text, type, options) => c.out.push({ text, type, options: options || {} });
   c.apiUrl = (u) => u;
   c.syncCharacterSession = async () => {};
-  c.logout = noop;
+  c.logouts = 0; c.logout = () => { c.logouts++; };
   c.executeTinTinLine = async (line) => { c.ran.push(line); const m = line.match(/^#read\s+(\S+)/i); if (m) await c.cmdRead([m[1]]); };
   c.ran = [];
   c.preprocessScript = (t) => t;
@@ -65,7 +70,8 @@ const okRes = (content) => ({ status: 200, json: async () => ({ success: true, c
   c = load(async () => { calls++; return { status: 429, json: async () => ({}) }; });
   await c.cmdRead(['startup']);
   const errs = c.out.filter(o => o.type === 'error');
-  const act = errs[0] && errs[0].options.action;
+  const acts = (errs[0] && (errs[0].options.actions || (errs[0].options.action ? [errs[0].options.action] : []))) || [];
+  const act = acts.find(a => /startup/.test(a.label || ''));
   check('R2: after 3 tries, one error with a reason + Retry action', calls >= 3 && errs.length === 1 && /429|busy/.test(errs[0].text) && act && typeof act.run === 'function' && /startup/.test(act.label || ''),
     `calls=${calls} errors=${errs.map(o => o.text).join(' / ')} action=${!!act}`);
 
@@ -81,6 +87,44 @@ const okRes = (content) => ({ status: 200, json: async () => ({ success: true, c
   await c.cmdRead(['startup']);
   check('R3: failed nested read keeps the parent in bulk mode', modeAfter && modeAfter.bulk === true && modeAfter.stack.includes('startup.tin'),
     JSON.stringify(modeAfter));
+
+  // R4
+  let checks = [];
+  calls = 0;
+  c = load(async (url) => {
+    if (/auth\.php\?action=check/.test(url)) { checks.push(url); return { status: 200, json: async () => ({ success: true, logged_in: true }) }; }
+    calls++;
+    if (calls === 1) return { status: 401, json: async () => ({ success: false, error: 'Authentication required' }) };
+    return okRes('#alias {r4} {ok}');
+  });
+  await c.cmdRead(['startup']);
+  check('R4: 401 with live login → retried, loaded, no logout, reported', c.ran.includes('#alias {r4} {ok}') && c.logouts === 0 && checks.some(u => /client_report=http_401/.test(u)),
+    `ran=${c.ran.length} logouts=${c.logouts} checks=${checks.length}`);
+
+  // R5
+  checks = [];
+  c = load(async (url) => {
+    if (/auth\.php\?action=check/.test(url)) { checks.push(url); return { status: 200, json: async () => ({ success: true, logged_in: false }) }; }
+    return { status: 401, json: async () => ({ success: false, error: 'Authentication required' }) };
+  });
+  await c.cmdRead(['startup']);
+  const e5 = c.out.filter(o => o.type === 'error');
+  const a5 = (e5[0] && e5[0].options.actions) || [];
+  check('R5: dead login → no auto-logout, error with Reload button', c.logouts === 0 && e5.length === 1 && /expired/.test(e5[0].text) && a5.some(a => /Reload/.test(a.label)),
+    `logouts=${c.logouts} errors=${e5.map(o => o.text).join(' / ')} actions=${a5.map(a => a.label)}`);
+
+  // R6
+  c = load(async (url) => {
+    if (/triggers\.php/.test(url)) return { status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+    if (/aliases\.php/.test(url)) return { status: 200, json: async () => ({ success: true, aliases: [{ pattern: 'r6', matchType: 'exact' }] }) };
+    if (/auth\.php/.test(url)) return { status: 200, json: async () => ({ success: true, logged_in: true }) };
+    return { status: 200, json: async () => ({ success: true }) };
+  });
+  c.aliases = [];
+  try { await c.loadSettings(); } catch (e) {}
+  const e6 = c.out.filter(o => o.type === 'error' && /Couldn't load your triggers/.test(o.text));
+  check('R6: failed trigger list → aliases still load + visible error with Reload', c.aliases.length === 1 && e6.length === 1 && (e6[0].options.actions || []).some(a => /Reload/.test(a.label)),
+    `aliases=${c.aliases.length} errors=${c.out.filter(o => o.type === 'error').map(o => o.text).join(' / ')}`);
 
   console.log(`\n=== Results: ${pass} passed, ${fail} failed ===\n`);
   process.exit(fail > 0 ? 1 : 0);

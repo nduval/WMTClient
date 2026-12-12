@@ -203,7 +203,21 @@ switch ($action) {
         break;
 
     case 'check':
-        if (isLoggedIn()) {
+        // Client load-failure report (2026-12-12): app.js calls check when a web API
+        // load fails (a 401 that may only be a request that lost its cookie, or a
+        // give-up after retries). Log it so these are visible server-side; the
+        // `cookie` field says whether THIS request carried the session cookie.
+        $clientLoggedIn = isLoggedIn();
+        if (isset($_GET['client_report'])) {
+            $clean = function ($v) { return substr(preg_replace('/[^A-Za-z0-9 _.,:\/()-]/', '', (string)$v), 0, 80); };
+            @file_put_contents(__DIR__ . '/../data/logs/auth.log', sprintf(
+                "[%s] CLIENT_REPORT: reason=%s what=%s logged_in=%s user=%s cookie=%s ip=%s\n",
+                date('Y-m-d H:i:s'), $clean($_GET['client_report']), $clean($_GET['what'] ?? ''),
+                $clientLoggedIn ? 'yes' : 'no', $clientLoggedIn ? getCurrentUserId() : '-',
+                isset($_COOKIE[SESSION_NAME]) ? 'SET' : 'NOT SET', $_SERVER['REMOTE_ADDR'] ?? '-'
+            ), FILE_APPEND | LOCK_EX);
+        }
+        if ($clientLoggedIn) {
             successResponse([
                 'logged_in' => true,
                 'user_id' => getCurrentUserId(),
