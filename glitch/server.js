@@ -6071,6 +6071,54 @@ function releaseLoginHeld(session, reason) {
 }
 
 /**
+ * LOGIN FALLBACK (2026-12-12). When the SERVER opens a fresh MUD connection for an
+ * attached browser, the browser is supposed to type the character name when it sees
+ * "Connected to …!" (pendingReconnect). mimic 2026-12-10 (13:15/13:45/13:54Z): three
+ * times the MUD showed its name prompt and NO name ever arrived (3K timed her out ×2);
+ * the server log shows nothing dropped it — the phone simply never sent it, and the
+ * same client code sends it correctly in a replay. So the login must not hinge on the
+ * browser catching that one message: if the name prompt sits LOGIN_FALLBACK_MS with no
+ * name, tell the browser to log in (session_new → onConnect: name, then password) —
+ * the same dispatch the bridge relink uses. One-shot per connection. SC4 is untouched:
+ * this is only armed on a connection that was NOT suppressed (the client asked for it).
+ */
+const LOGIN_FALLBACK_MS = parseInt(process.env.WMT_LOGIN_FALLBACK_MS, 10) || 3000;
+function armLoginFallback(session) {
+  session._loginFallbackArmedAt = Date.now();
+  session._loginFallbackFired = false;
+}
+function scheduleLoginFallback(session) {
+  if (!session._loginFallbackArmedAt || session._loginFallbackFired || session._loginFallbackTimer) return;
+  if (Date.now() - session._loginFallbackArmedAt > 30000) return;
+  session._loginFallbackTimer = setTimeout(() => {
+    session._loginFallbackTimer = null;
+    const armedAt = session._loginFallbackArmedAt || 0;
+    let reason = null;
+    if (session._loginFallbackFired) reason = 'already_fired';
+    else if ((session._loginNameArrivedAt || 0) >= armedAt) reason = 'name_arrived';
+    else if (!session._atNamePrompt) reason = 'not_at_name_prompt';
+    else if (!session.mudSocket || session.mudSocket.destroyed) reason = 'mud_gone';
+    else if (session.explicitDisconnect) reason = 'explicit_disconnect';
+    else if (!session.characterName) reason = 'no_character';
+    else if (![...(session.wsClients || [])].some(w => w.readyState === WebSocket.OPEN)) reason = 'no_browser';
+    if (reason) {
+      if (reason !== 'name_arrived') console.log(`[login-fallback] not needed for ${effectiveCharName(session)}: ${reason}`);
+      return;
+    }
+    session._loginFallbackFired = true;
+    logSessionEvent('AUTOLOGIN_FALLBACK', {
+      token: session.token ? session.token.substring(0, 8) : null,
+      user: session.userId,
+      char: session.characterName,
+      waitedMs: Date.now() - armedAt,
+      reason: 'name prompt with no name from the browser — dispatching login'
+    });
+    writeSessionLog(session, 'login_gate', { action: 'fallback_login' });
+    dispatchRelinkSessionNew(session);
+  }, LOGIN_FALLBACK_MS);
+}
+
+/**
  * Wizard mail check on REATTACH (2026-11-27). Wizards are kept logged in 24/7, so a
  * MUD-mail arrival fires its one alert line while no browser may be attached and is
  * missed. 3K's `biff` prints NOTHING when there is no new mail, so sending it whenever
@@ -7765,10 +7813,17 @@ function connectToMud(session) {
         return;   // resumed path complete — never fall through to a name send
       }
       // Genuinely fresh connection — no socket was held. Notify + log in.
+      // A NEW MUD socket starts at the login prompt: reset the per-login flags so the
+      // name-prompt guards (login gate, 3klient drop, name capture) arm again. Without
+      // this, _nameCaptured stayed true from an earlier login in the same server run and
+      // a later fresh connect never set _atNamePrompt.
+      session._nameCaptured = false;
+      session._loginNameArrivedAt = 0;
       sendToClient(session, {
         type: 'system',
         message: `Connected to ${session.targetHost}:${session.targetPort}!`
       });
+      armLoginFallback(session);
       // Fresh bridgeMode auth: the browser ran the silent init and expects
       // session_new to drive onConnect (char name + password). This is a real
       // new login (no socket held), so typing the name is correct here.
@@ -7815,6 +7870,7 @@ function connectToMud(session) {
     // journalctl event — flag setting is idempotent.
     if (text.includes('Enter your character name') && !session._nameCaptured) {
       session._atNamePrompt = true;
+      scheduleLoginFallback(session);
     }
     // The MUD REJECTED the name and is asking again ("No record found…/Then try
     // again", "Invalid character in position N", "That name is too long", each
@@ -8604,6 +8660,12 @@ wss.on('connection', (ws, req) => {
             holdForLogin(session, ws, data);
             break;
           }
+          // A name (anything the gate let through, non-MIP) reached the name prompt —
+          // the login fallback must not type a second one.
+          if (session._atNamePrompt && String(data.command || '').trim() &&
+              !/^3klient(\s|$)/i.test(String(data.command).trim())) {
+            session._loginNameArrivedAt = Date.now();
+          }
 
           // MIP-at-name-prompt guard: the client (re)enables MIP on a resume and
           // sends '3klient <id>~~PortalWMT...' registration commands. If a resume
@@ -8634,6 +8696,19 @@ wss.on('connection', (ws, req) => {
               session._passwordPromptNoticeSent = true;
               sendToClient(session, { type: 'system', message: 'The MUD is waiting for your password — type it to continue.' });
             }
+            break;
+          }
+
+          // A late duplicate of the client's AUTO-LOGIN name (flagged loginName) that
+          // lands on the password prompt would be taken as the password ("Incorrect
+          // password"). Possible when the server's login fallback and a slow client's
+          // own name-send both fire. Drop it — a real password is never flagged.
+          if (data.loginName && session._eagerAtPasswordPrompt &&
+              (Date.now() - (session._eagerAtPasswordPromptAt || 0)) < 120000 &&
+              session._actualMudChar &&
+              String(data.command || '').trim().toLowerCase() === session._actualMudChar) {
+            console.log(`[login-gate] dropped duplicate auto-login name at password prompt for ${effectiveCharName(session)}`);
+            writeSessionLog(session, 'login_gate', { action: 'drop_dup_name' });
             break;
           }
 
@@ -8748,6 +8823,7 @@ wss.on('connection', (ws, req) => {
                 session._actualMudChar = candidate;
                 session._atNamePrompt = false;
                 session._nameCaptured = true;
+                session._loginNameArrivedAt = Date.now();   // login fallback: a name DID arrive
                 if (previous !== candidate) {
                   logSessionEvent('MUD_CHAR_RESOLVED', {
                     token: session.token ? session.token.substring(0, 8) : null,

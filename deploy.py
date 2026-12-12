@@ -735,6 +735,11 @@ def run_test_suites(only_scripts=None):
         # once in game; a bare "What is your name:" re-prompt re-arms the gate. Negative-
         # controlled (G1 fails on the pre-fix server).
         ('LoginGate', 'test_login_gate.js'),
+        # LOGIN FALLBACK (2026-12-12, mimic 12-10 ×3): a server-opened fresh MUD connection
+        # sitting at the real 3K name prompt with no name from the browser → server sends
+        # session_new so the browser logs in; no second login when the browser did send it;
+        # a late duplicate auto-login name at Password: is dropped. Negative-controlled (F1).
+        ('LoginFallback', 'test_login_fallback.js'),
         # Wizard reattach mail check (2026-11-27): when a WIZARD's browser re-attaches to
         # an already-live logged-in session (resume / rekey / bridge resume), the server
         # sends `biff` once (3K prints nothing when there's no mail). Never on a fresh

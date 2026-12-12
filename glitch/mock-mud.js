@@ -183,6 +183,15 @@ class MockMudSession {
     }
 
     sendLogin() {
+        // One-shot (set by __realbanner): greet this connection with the REAL 3K
+        // banner the server's name-prompt detection matches, like a fresh connect
+        // on resume. Used by test_login_fallback.
+        if (MockMudSession.nextBannerReal) {
+            MockMudSession.nextBannerReal = false;
+            this.sendLine('Connecting...');
+            this.send('<Entering 3Kingdoms.  Enter your character name or press enter to continue>');
+            return;
+        }
         this.sendLine('');
         this.sendLine(`${ANSI.bold}${ANSI.cyan}=======================================`);
         this.sendLine(`  Welcome to Mock MUD (WMT Test Server)`);
@@ -311,6 +320,12 @@ class MockMudSession {
                 setTimeout(() => { try { this.sendLine(text); } catch (e) {} }, ms);
                 break;
             }
+
+            case '__realbanner':
+                // Next NEW connection gets the real 3K login banner (see sendLogin).
+                MockMudSession.nextBannerReal = true;
+                this.sendLine('[Test] next connection gets the real 3K banner');
+                break;
 
             case '__nameprompt': {
                 // Emit the REAL 3K relink name-prompt banner the server's event
