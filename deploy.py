@@ -740,6 +740,11 @@ def run_test_suites(only_scripts=None):
         # session_new so the browser logs in; no second login when the browser did send it;
         # a late duplicate auto-login name at Password: is dropped. Negative-controlled (F1).
         ('LoginFallback', 'test_login_fallback.js'),
+        # RESTORE BRIDGE-MISS (2026-12-12, unattended-upgrades restarted the bridge): a
+        # restored session the bridge no longer holds must drop its dead socket so the
+        # browser sees "MUD disconnected" and reconnects — not a 10h "connection active"
+        # zombie (mimic, Crolack). Negative-controlled (M1/M2).
+        ('RestoreBridgeMiss', 'test_restore_bridge_miss.js'),
         # Wizard reattach mail check (2026-11-27): when a WIZARD's browser re-attaches to
         # an already-live logged-in session (resume / rekey / bridge resume), the server
         # sends `biff` once (3K prints nothing when there's no mail). Never on a fresh

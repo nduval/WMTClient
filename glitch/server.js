@@ -3264,8 +3264,31 @@ async function restorePersistentSessions() {
         if (session.explicitDisconnect) closeSession(session, 'explicit disconnect');
       });
 
+      const restoredSocket = session.mudSocket;
       session.mudSocket.on('error', (err) => {
         console.error('MUD socket error (bridge):', err.message);
+        // RESUME MISS (2026-12-12): the bridge no longer holds this connection
+        // (it was restarted — unattended-upgrades restarted wmt-bridge at 06:56Z and
+        // dropped every MUD socket). Before, the dead BridgeSocket stayed on the
+        // session, every browser resume reported "MUD connection active"
+        // (writable=false, "reporting connected anyway") and typed commands went
+        // nowhere for 10h (mimic, Crolack). Drop it so the next resume reports the
+        // MUD as disconnected and the browser reconnects + logs in normally.
+        if (/No active MUD connection/i.test(err.message || '') &&
+            session.mudSocket === restoredSocket && !restoredSocket.writable) {
+          logSessionEvent('RESTORE_BRIDGE_MISS', {
+            token: ps.token.substring(0, 8),
+            char: ps.characterName,
+            note: 'bridge has no MUD connection for this session — cleared; browser will reconnect'
+          });
+          writeSessionLog(session, 'session', { event: 'restore_bridge_miss' });
+          try { restoredSocket.removeAllListeners(); restoredSocket.destroy(); } catch (e) {}
+          session.mudSocket = null;
+          if (session.wsClients && session.wsClients.size > 0) {
+            sendToClient(session, { type: 'system', message: 'Connection to MUD closed.' });
+          }
+          return;
+        }
         if (!session.serverRestarting) {
           sendToClient(session, { type: 'error', message: 'MUD connection error: ' + err.message });
         }
