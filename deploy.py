@@ -90,9 +90,12 @@ def run_cmd(cmd, timeout=180, **kw):
     if kw.pop('capture_output', False):
         kw['stdout'] = subprocess.PIPE
         kw['stderr'] = subprocess.PIPE
+    stdin_data = kw.pop('input', None)
+    if stdin_data is not None:
+        kw['stdin'] = subprocess.PIPE
     p = subprocess.Popen(cmd, **kw)
     try:
-        out, err = p.communicate(timeout=timeout)
+        out, err = p.communicate(input=stdin_data, timeout=timeout)
         return subprocess.CompletedProcess(cmd, p.returncode, stdout=out, stderr=err)
     except subprocess.TimeoutExpired:
         _timeout_autopsy()
@@ -911,6 +914,57 @@ def print_prod_db_health():
         print(f"\n=== Production database health ===\n  (unavailable: {e})")
 
 
+def print_pending_service_restarts():
+    """Warn when wmt-bridge / wmt-server are running on library code that an OS update
+    has since replaced. needrestart is configured NEVER to restart them
+    (/etc/needrestart/conf.d/wmt-no-restart.conf, 2026-12-12) because an automatic
+    bridge restart linkdeads every player (it did on 2026-12-10 and 2026-12-12), so a
+    pending restart is surfaced here instead — restart deliberately, after warning
+    players. Same test needrestart uses: mapped .so / binary files marked (deleted).
+    Best-effort: never blocks a deploy."""
+    ssh_key = Path.home() / '.ssh' / 'wmt-client-socket.pem'
+    host = '3.14.128.194'
+    script = r'''for s in wmt-bridge wmt-server; do
+  p=$(systemctl show -p MainPID --value $s)
+  [ "$p" -gt 0 ] 2>/dev/null || continue
+  libs=$(sudo grep -E '\.so[^ ]* \(deleted\)|/s?bin/[^ ]* \(deleted\)' /proc/$p/maps 2>/dev/null | awk '{print $6}' | sort -u | tr '\n' ' ')
+  exe=$(sudo readlink /proc/$p/exe)
+  echo "$s|$libs|$exe"
+done
+'''
+    try:
+        result = run_cmd(
+            f'ssh -i "{ssh_key}" -o ConnectTimeout=15 ubuntu@{host} "bash -s"',
+            # bytes, not text: text mode on Windows turns \n into \r\n and bash
+            # chokes on "do\r" (verified 2026-12-12).
+            shell=True, capture_output=True, timeout=30, input=script.encode()
+        )
+        out = (result.stdout or b'').decode('utf-8', 'replace')
+        if result.returncode != 0:
+            err = (result.stderr or b'').decode('utf-8', 'replace').strip()
+            print(f"\n  (service-restart check failed rc={result.returncode}: {err[:160]})")
+            return
+        pending = []
+        for line in out.strip().splitlines():
+            parts = line.split('|')
+            if len(parts) != 3:
+                continue
+            name, libs, exe = parts[0], parts[1].strip(), parts[2].strip()
+            if libs or exe.endswith('(deleted)'):
+                pending.append((name, libs or exe))
+        if pending:
+            print("\n=== WARNING: OS updates waiting on a service restart ===")
+            for name, what in pending:
+                print(f"  {name}: running replaced code ({what[:160]})")
+            if any(n == 'wmt-bridge' for n, _ in pending):
+                print("  wmt-bridge restart = EVERY player linkdead. Pick a moment, warn players,")
+                print("  then: sudo systemctl restart wmt-bridge  (never automatic - see needrestart conf.d)")
+            if any(n == 'wmt-server' for n, _ in pending):
+                print("  wmt-server picks the update up on its next normal deploy restart.")
+    except Exception as e:
+        print(f"\n  (service-restart check unavailable: {e})")
+
+
 def php_lint_changed(php_files):
     """`php -l` every changed PHP file on the sandbox (review F3). The PHP suites
     (PhpLogin/ScriptBackup) exercise only the login chain + functions.php backup —
@@ -1267,6 +1321,7 @@ def main():
             sys.exit(1)
         passed, failed, details = run_test_suites()
         print_prod_db_health()
+        print_pending_service_restarts()
         if failed > 0:
             print(f"\n=== {failed} test(s) failed ===")
             dstatus(f"FAILED: {failed} test(s) failed")
@@ -1296,6 +1351,7 @@ def main():
         if deploy_test_server():
             passed, failed, details = run_test_suites()
             print_prod_db_health()
+            print_pending_service_restarts()
             if failed == 0:
                 test_ok = True
             else:
@@ -1329,6 +1385,7 @@ def main():
         if deploy_test_server():
             passed, failed, details = run_test_suites()
             print_prod_db_health()
+            print_pending_service_restarts()
             if failed > 0:
                 print(f"\nWARNING: {failed} test(s) failed on sandbox.")
                 if args.force:
