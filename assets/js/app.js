@@ -4620,28 +4620,40 @@ class WMTClient {
     // not inferred from focus: Android's Back button hides the keyboard but leaves
     // focus in the command box, which is exactly the stuck-header state.
     installViewportGuard() {
-        const keyboardOpen = () => {
+        // Size the app to the VISIBLE viewport (2026-12-12). iOS Safari doesn't
+        // resize the layout when the keyboard opens (it ignores interactive-widget),
+        // so a 100dvh app kept its command line UNDER the keyboard, and with the
+        // document scroll locked the player could only rubber-band. visualViewport.
+        // height is the area above the keyboard on every browser; with the app that
+        // tall and the document at scrollTop 0, the input sits right above the keys
+        // and the header stays on screen. Skipped while pinch-zoomed (scale > 1),
+        // where the visual viewport is a zoom window, not the screen.
+        const root = document.documentElement;
+        const fit = () => {
             const vv = window.visualViewport;
-            if (vv) return (window.innerHeight - vv.height) > 80;
-            const el = document.activeElement;   // no visualViewport: fall back to focus
-            return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
-        };
-        const reset = () => {
-            const se = document.scrollingElement || document.documentElement;
-            if ((window.scrollY || se.scrollTop) && !keyboardOpen()) {
+            if (vv && vv.scale > 1.05) return;
+            const h = Math.round(vv ? vv.height : window.innerHeight);
+            if (h > 0) root.style.setProperty('--app-height', h + 'px');
+            const se = document.scrollingElement || root;
+            if (window.scrollY || se.scrollTop) {
                 window.scrollTo(0, 0);
                 se.scrollTop = 0;
             }
         };
-        window.addEventListener('scroll', reset, { passive: true });
-        // Keyboard closing = focus leaving the input; wait for the browser's own
-        // relayout to finish before resetting.
-        document.addEventListener('focusout', () => setTimeout(reset, 150));
+        // Browsers also scroll the document to reveal a focused input; the app now
+        // always fits the visible area, so any document scroll is unwanted.
+        window.addEventListener('scroll', fit, { passive: true });
         if (window.visualViewport) {
-            window.visualViewport.addEventListener('resize', () => setTimeout(reset, 50));
+            window.visualViewport.addEventListener('resize', fit);
+            window.visualViewport.addEventListener('scroll', fit);
         }
-        window.addEventListener('orientationchange', () => setTimeout(reset, 300));
-        window.addEventListener('pageshow', reset);
+        // Keyboard open/close animates; settle once it's done.
+        document.addEventListener('focusin', () => { setTimeout(fit, 50); setTimeout(fit, 350); });
+        document.addEventListener('focusout', () => { setTimeout(fit, 50); setTimeout(fit, 350); });
+        window.addEventListener('orientationchange', () => setTimeout(fit, 300));
+        window.addEventListener('resize', fit);
+        window.addEventListener('pageshow', fit);
+        fit();
     }
 
     handleInputKeydown(e) {
