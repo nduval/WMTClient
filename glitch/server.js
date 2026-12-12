@@ -8636,6 +8636,37 @@ wss.on('connection', (ws, req) => {
           // stops stamping it. See bug_serverside_end_idle_active_kick.
           session.lastInputAt = Date.now();
 
+          // TYPED INTO A DEAD MUD LINK (2026-12-12). Before, a command typed while the
+          // MUD was disconnected was dropped with no reply at all — it felt "stuck".
+          // Now: hold it, and (no connection at all) ask this browser to reconnect +
+          // log in; the held command is sent once we're in the game (releaseLoginHeld).
+          // A socket that exists but isn't writable yet is a connect in progress —
+          // just hold. Typing is the player's own intent, so it is not an SC4
+          // auto-reconnect.
+          {
+            const cmdText = String(data.command || '').trim();
+            const live = session.mudSocket && !session.mudSocket.destroyed;
+            if (cmdText && !/^3klient(\s|$)/i.test(cmdText) && (!live || !session.mudSocket.writable)) {
+              if (!session._loginHeld) session._loginHeld = [];
+              session._loginHeld.push({ data: { ...data }, ws, at: Date.now() });
+              if (session._loginHeld.length > LOGIN_HOLD_MAX) session._loginHeld.shift();
+              writeSessionLog(session, 'login_gate', { action: live ? 'hold_connecting' : 'hold_disconnected', cmd: cmdText.substring(0, 80) });
+              if (!live && session.targetHost && Date.now() - (session._typedReconnectAt || 0) > 15000) {
+                session._typedReconnectAt = Date.now();
+                session._autoReconnect = false;
+                session.explicitDisconnect = false;
+                logSessionEvent('TYPED_RECONNECT', {
+                  token: session.token ? session.token.substring(0, 8) : null,
+                  user: session.userId,
+                  char: session.characterName
+                });
+                sendToClient(session, { type: 'system', message: `Not connected to the MUD — reconnecting and logging you in. "${cmdText.substring(0, 40)}" will be sent once you're in.` });
+                try { ws.send(JSON.stringify({ type: 'mud_reconnect' })); } catch (e) {}
+              }
+              break;
+            }
+          }
+
           // Guest-mode name-prompt restriction: when a guest session is at
           // the MUD's name prompt, the only allowed name is "guest". Any
           // other typed name gets dropped before reaching the MUD. Without

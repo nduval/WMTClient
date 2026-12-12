@@ -3989,6 +3989,17 @@ class WMTClient {
             html = html.replace(/&lt;hl style="([^"]*)"&gt;(.*?)&lt;\/hl&gt;/gi, '<span style="$1">$2</span>');
 
             line.innerHTML = html || '&nbsp;';
+            // Optional one-click recovery action on a line (e.g. Retry a failed #read).
+            if (item.options.action && typeof item.options.action.run === 'function') {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'output-action';
+                btn.textContent = item.options.action.label || 'Retry';
+                const run = item.options.action.run;
+                btn.addEventListener('click', () => { btn.disabled = true; run(); });
+                line.appendChild(document.createTextNode(' '));
+                line.appendChild(btn);
+            }
             fragment.appendChild(line);
 
             if (item.options.sound) lastSound = item.options.sound;
@@ -13226,14 +13237,43 @@ class WMTClient {
         if (!this._readStack) this._readStack = [];
         const calledFrom = this._readStack.length ? this._readStack[this._readStack.length - 1] : null;
 
+        // The top-level script of this read chain — what a Retry re-runs (a nested
+        // file's triggers only make sense loaded from its parent, like a refresh does).
+        const rootFile = this._readStack.length ? this._readStack[0] : filename;
+        let pushed = false;
         try {
-            let res = await fetch(this.apiUrl(`api/scripts.php?action=get&filename=${encodeURIComponent(filename)}`));
-            // If session lost character selection, re-sync and retry once
-            if (res.status === 401) {
-                await this.syncCharacterSession();
-                res = await fetch(this.apiUrl(`api/scripts.php?action=get&filename=${encodeURIComponent(filename)}`));
+            const url = this.apiUrl(`api/scripts.php?action=get&filename=${encodeURIComponent(filename)}`);
+            // Transient failures (2026-12-12, Nathan at work): a network blip, the web
+            // host's rate limit (429) or a 5xx/HTML error page made #read print a bare
+            // red "Failed to read script" and the only cure was a hard refresh. Retry
+            // those a few times with backoff before giving up; auth (401) keeps its
+            // own path below.
+            let res = null, data = null, why = '';
+            for (let attempt = 1; attempt <= 3; attempt++) {
+                why = '';
+                try {
+                    res = await fetch(url);
+                    if (res.status === 401) {   // session lost character selection: re-sync, retry once
+                        await this.syncCharacterSession();
+                        res = await fetch(url);
+                    }
+                    if (res.status === 429 || res.status >= 500) {
+                        why = `the web server is busy (HTTP ${res.status})`;
+                    } else {
+                        try { data = await res.json(); } catch (e) { why = `unexpected response (HTTP ${res.status})`; }
+                    }
+                } catch (e) {
+                    why = 'network error — the web server did not respond';
+                }
+                if (!why) break;
+                if (attempt < 3) await new Promise(r => setTimeout(r, attempt === 1 ? 1500 : 4000));
             }
-            const data = await res.json();
+            if (why) {
+                const fromMsg = calledFrom ? ` (from ${calledFrom})` : '';
+                this.appendOutput(`Failed to read script "${filename}"${fromMsg}: ${why}. Tried 3 times.`, 'error',
+                    { action: { label: `Retry ${rootFile}`, run: () => this.cmdRead([rootFile]) } });
+                return;
+            }
 
             // Auth failure after the one retry = the session is dead (the
             // laptop-sleep / reconnect "Failed to read script startup.tin,
@@ -13260,6 +13300,7 @@ class WMTClient {
             this.readingSilent = true;
             this._bulkLoading = true;
             this._readStack.push(filename);
+            pushed = true;
 
             // Two-pass parsing matching TinTin++ read_file() in files.c:
             //   Pass 1: Preprocess — collapse newlines inside braces into spaces,
@@ -13304,10 +13345,16 @@ class WMTClient {
                 this.renderScriptsSidebar();
             }
         } catch (e) {
-            this._readStack.pop();
+            // Only pop OUR entry. Popping unconditionally removed the PARENT's entry when
+            // a nested read failed early, flipping the rest of the parent script out of
+            // silent/bulk mode → hundreds of individual saves → web-host rate limit (429)
+            // → more failed reads.
+            if (pushed) this._readStack.pop();
             this.readingSilent = this._readStack.length > 0;
+            this._bulkLoading = this._readStack.length > 0;
             const fromMsg = calledFrom ? ` (from ${calledFrom})` : '';
-            this.appendOutput(`Failed to read script "${filename}"${fromMsg}`, 'error');
+            this.appendOutput(`Failed to read script "${filename}"${fromMsg}: ${e && e.message ? e.message : 'unknown error'}`, 'error',
+                { action: { label: `Retry ${rootFile}`, run: () => this.cmdRead([rootFile]) } });
             console.error(e);
         }
     }

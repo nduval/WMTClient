@@ -11,6 +11,8 @@
  *       (Also proves the fresh connection re-arms the name prompt after an earlier
  *       login in the same run — _nameCaptured reset.)
  *   F2  same, but the client sends its name on "Connected to" → NO session_new
+ *   F4  a command typed while the MUD is disconnected → mud_reconnect + notice,
+ *       held, and sent once logged back in (was: silently dropped)
  *   F3  a late duplicate auto-login name (loginName) at the password prompt is
  *       DROPPED, not taken as the password; the real password then logs in
  *
@@ -136,6 +138,31 @@ async function main() {
     const inAfter = await waitFor(() => since(m).includes('Welcome back'), 5000);
     if (!tookAsPw && dropped && inAfter) ok('F3: duplicate auto-login name dropped at password prompt; real password logs in');
     else bad('F3: dup name', `takenAsPassword=${tookAsPw} dropLog=${dropped} loggedInAfter=${inAfter}`);
+
+    // F4: a command typed while the MUD is DISCONNECTED is held, the browser is told
+    // to reconnect (mud_reconnect + notice), and the command is sent after login.
+    await sleep(800);
+    c.send('command', { command: '__realbanner' }); await sleep(400);
+    m = c.raw.length;
+    c.send('command', { command: '__disconnect' });
+    await waitFor(() => since(m).includes('Connection to MUD closed'), 6000);
+    await sleep(500);
+    mm = c.msgs.length;
+    c.send('command', { command: 'xyzzy' });
+    const told = await waitFor(() => msgsSince(mm).some(x => x.type === 'mud_reconnect'), 4000);
+    const notice = msgsSince(mm).some(x => x.type === 'system' && /Not connected to the MUD/.test(x.message || ''));
+    // act like the client: reconnect, then log in
+    m = c.raw.length;
+    c.send('set_server', { host: 'localhost', port: 4000 });
+    await waitFor(() => /Connected to/.test(since(m)), 5000); await sleep(500);
+    c.send('command', { command: 'fbrunner', loginName: true });
+    await waitFor(() => since(m).includes('Password:'), 4000);
+    c.send('command', { command: 'pw4' });
+    await waitFor(() => since(m).includes('Welcome back'), 5000); await sleep(400);
+    c.send('command', { command: '__emit 3Kingdoms welcomes you back from linkdeath.' });
+    const sent = await waitFor(() => /What\? \\?"xyzzy/.test(since(m)), 5000);
+    if (told && notice && sent) ok('F4: typed while disconnected → reconnect requested, command sent after login');
+    else bad('F4: typed reconnect', `mud_reconnect=${told} notice=${notice} commandSentAfterLogin=${sent}`);
   } finally { done(); }
 
   function done() {
