@@ -7701,46 +7701,7 @@ function dispatchRelinkSessionNew(session) {
 /**
  * Create and connect MUD socket for a session
  */
-// A browser can stay attached to a session after closeSession() (e.g. idle auto-#end):
-// its WS still points at the closed object, which is no longer in `sessions` or
-// `userCharacterSessions`. If that browser then reconnects the MUD (typed command →
-// TYPED_RECONNECT, bridge-restart mud_reconnect, set_server), the connection must not
-// run on a dead object. 2026-12-13: it did — the "zombie" stayed `closed`, so every
-// later idle #end was a no-op (SESSION_SERVERSIDE_END every 25 min all night, char
-// never went linkdead) and the next device couldn't find it to rejoin, so it opened a
-// second session and took the character over (2026-12-14 08:30 ET).
-// Reopen = mark it live again and re-register it. Refused if another live session
-// already owns this token or this (user, character) — then there is nothing to revive.
-function reopenSession(session) {
-  if (!session.closed) return true;
-  const key = (session.userId && session.characterId) ? `${session.userId}:${session.characterId}` : null;
-  const tokenOwner = sessions.get(session.token);
-  const charOwner = key ? userCharacterSessions.get(key) : null;
-  if ((tokenOwner && tokenOwner !== session) || (charOwner && charOwner !== session.token && sessions.has(charOwner))) {
-    logSessionEvent('SESSION_REOPEN_REFUSED', {
-      token: session.token ? session.token.substring(0, 8) : null,
-      user: session.userId, char: effectiveCharName(session),
-      owner: (tokenOwner && tokenOwner !== session) ? 'token' : 'character'
-    });
-    return false;
-  }
-  session.closed = false;
-  session.explicitDisconnect = false;
-  session._loginAuditPending = true;
-  sessions.set(session.token, session);
-  if (key) userCharacterSessions.set(key, session.token);
-  logSessionEvent('SESSION_REOPEN', {
-    token: session.token ? session.token.substring(0, 8) : null,
-    user: session.userId, char: effectiveCharName(session)
-  });
-  return true;
-}
-
 function connectToMud(session) {
-  if (session.closed && !reopenSession(session)) {
-    sendToClient(session, { type: 'system', message: 'This session has ended and the character is connected from another session. Reload the page to join it.' });
-    return;
-  }
   // If the browser reconnected during the post-deploy restore window, its session
   // carries a fresh/drifted token; switch to the persisted stable bridgeToken so we
   // RESUME the live socket here instead of fresh-logging-in. No-op outside that window.
@@ -8674,37 +8635,6 @@ wss.on('connection', (ws, req) => {
           // the accurate "last input" measure; a suspended mobile client simply
           // stops stamping it. See bug_serverside_end_idle_active_kick.
           session.lastInputAt = Date.now();
-
-          // TYPED INTO A DEAD MUD LINK (2026-12-12). Before, a command typed while the
-          // MUD was disconnected was dropped with no reply at all — it felt "stuck".
-          // Now: hold it, and (no connection at all) ask this browser to reconnect +
-          // log in; the held command is sent once we're in the game (releaseLoginHeld).
-          // A socket that exists but isn't writable yet is a connect in progress —
-          // just hold. Typing is the player's own intent, so it is not an SC4
-          // auto-reconnect.
-          {
-            const cmdText = String(data.command || '').trim();
-            const live = session.mudSocket && !session.mudSocket.destroyed;
-            if (cmdText && !/^3klient(\s|$)/i.test(cmdText) && (!live || !session.mudSocket.writable)) {
-              if (!session._loginHeld) session._loginHeld = [];
-              session._loginHeld.push({ data: { ...data }, ws, at: Date.now() });
-              if (session._loginHeld.length > LOGIN_HOLD_MAX) session._loginHeld.shift();
-              writeSessionLog(session, 'login_gate', { action: live ? 'hold_connecting' : 'hold_disconnected', cmd: cmdText.substring(0, 80) });
-              if (!live && session.targetHost && Date.now() - (session._typedReconnectAt || 0) > 15000) {
-                session._typedReconnectAt = Date.now();
-                session._autoReconnect = false;
-                session.explicitDisconnect = false;
-                logSessionEvent('TYPED_RECONNECT', {
-                  token: session.token ? session.token.substring(0, 8) : null,
-                  user: session.userId,
-                  char: session.characterName
-                });
-                sendToClient(session, { type: 'system', message: `Not connected to the MUD — reconnecting and logging you in. "${cmdText.substring(0, 40)}" will be sent once you're in.` });
-                try { ws.send(JSON.stringify({ type: 'mud_reconnect' })); } catch (e) {}
-              }
-              break;
-            }
-          }
 
           // Guest-mode name-prompt restriction: when a guest session is at
           // the MUD's name prompt, the only allowed name is "guest". Any

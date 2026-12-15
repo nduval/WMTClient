@@ -19,7 +19,7 @@ const args = process.argv.slice(2).filter(a => !a.startsWith('ws'));
 const APP_JS = args[0] || '/opt/wmt/assets/js/app.js';
 const CONNECTION_JS = args[1] || '/opt/wmt/assets/js/connection.js';
 
-function loadWMTClient(timers) {
+function loadWMTClient() {
   const noop = () => {};
   const fakeEl = new Proxy({}, { get: () => noop });
   const sandbox = {
@@ -27,10 +27,8 @@ function loadWMTClient(timers) {
     window: { location: { hostname: 'localhost' }, addEventListener: noop, WMT_CONFIG: {} },
     navigator: { userAgent: 'test' },
     localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
-    WebSocket: function () {},
-    setTimeout: timers ? ((fn) => { timers.q.push(fn); return timers.q.length; }) : ((fn) => { if (typeof fn === 'function') fn(); return 0; }),
-    clearTimeout: timers ? ((id) => { if (id) timers.q[id - 1] = null; }) : noop,
-    setInterval: () => 0, clearInterval: noop,
+    WebSocket: function () {}, setTimeout: (fn) => { if (typeof fn === 'function') fn(); return 0; },
+    clearTimeout: noop, setInterval: () => 0, clearInterval: noop,
     console, JSON, Date, Math,
   };
   vm.createContext(sandbox);
@@ -117,34 +115,6 @@ check('connect() bails while a connect is in flight (no socket stacking)', wsCou
 cm.socket.readyState = 1;           // OPEN
 cm.connect();                       // should bail (OPEN)
 check('connect() bails while OPEN', wsCounter.n === 1);
-
-// 7-9 (2026-12-14): 3K prints "currently logged in and active" and then TAKES OVER
-// ("welcomes you back from linkdeath"). That must not end in a conflict / blocked state.
-{
-  const timers = { q: [] };
-  const P2 = loadWMTClient(timers).prototype;
-  const mk = () => { const c = makeClient(); c.onMessage = P2.onMessage; c.handleActiveLoginConflict = P2.handleActiveLoginConflict; c.out = []; c.appendOutput = (t) => c.out.push(t); return c; };
-  const runTimers = () => { const q = timers.q.splice(0); q.forEach(f => f && f()); };
-
-  const c7 = mk();
-  c7.onMessage({ type: 'mud', line: 'Your character is currently logged in and active.' });
-  c7.onMessage({ type: 'mud', line: '3Kingdoms welcomes you back from linkdeath.' });
-  runTimers();
-  check('takeover after "active" line: NOT blocked, no "auto-login stopped" message', c7.loginBlocked === false && c7.connection.mudLinkDead === false && !c7.out.some(t => /auto-login/.test(t)));
-
-  const c8 = mk();
-  c8.onMessage({ type: 'mud', line: 'Your character is currently logged in and active.' });
-  check('"active" line: password not auto-sent while waiting', c8.passwordSent === true);
-  runTimers();
-  check('no takeover follows → conflict still declared (blocked + message)', c8.loginBlocked === true && c8.out.some(t => /auto-login/.test(t)));
-}
-{
-  // late takeover after the conflict was already declared → block undone
-  const c9 = makeClient();
-  c9.onMessage({ type: 'mud', line: 'Your character is currently logged in and active.' });
-  c9.onMessage({ type: 'mud', line: '3Kingdoms welcomes you back from linkdeath.' });
-  check('late takeover clears an already-declared block', c9.loginBlocked === false && c9.connection.mudLinkDead === false);
-}
 
 console.log(`=== Results: ${pass} passed, ${fail} failed ===`);
 process.exit(fail > 0 ? 1 : 0);

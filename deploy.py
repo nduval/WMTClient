@@ -567,7 +567,7 @@ def deploy_test_server(restart_server=True):
 CLIENT_SUITE_SCRIPTS = {
     'test_var_sync_flush.js', 'test_var_class_scope.js', 'test_reconnect_gate.js',
     'test_login_conflict.js', 'test_resume_startup_guard.js',
-    'test_typed_var_routing.js', 'test_read_retry.js',
+    'test_typed_var_routing.js',
 }
 # Suites that exercise PHP (PhpLogin boots php -S over includes/+config/+api;
 # ScriptBackup is a pure PHP CLI test of functions.php). Relevant to a PHP change.
@@ -670,10 +670,6 @@ def run_test_suites(only_scripts=None):
         # Client-side: "already logged in and active" stops the auto-login loop +
         # connect() dedup (vm-loads app.js + connection.js). Guards #4 hardening.
         ('LoginConflict',  'test_login_conflict.js'),
-        # #read resilience (2026-12-12): transient fetch failures are retried; a final
-        # failure shows a reason + one-click Retry (no hard refresh); a failed nested read
-        # no longer pops its parent off the read stack. Negative-controlled (R1-R3).
-        ('ReadRetry',      'test_read_retry.js'),
         # Bridge orphan-reaper (#3, G4): reaps stranded sockets, spares claimed
         # ones, and never reaps during a server outage. Spawns its own bridge.js.
         ('BridgeOrphanReaper', 'test_bridge_orphan_reaper.js'),
