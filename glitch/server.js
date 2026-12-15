@@ -7701,7 +7701,46 @@ function dispatchRelinkSessionNew(session) {
 /**
  * Create and connect MUD socket for a session
  */
+// A browser can stay attached to a session after closeSession() (e.g. idle auto-#end):
+// its WS still points at the closed object, which is no longer in `sessions` or
+// `userCharacterSessions`. If that browser then reconnects the MUD (typed command →
+// TYPED_RECONNECT, bridge-restart mud_reconnect, set_server), the connection must not
+// run on a dead object. 2026-12-13: it did — the "zombie" stayed `closed`, so every
+// later idle #end was a no-op (SESSION_SERVERSIDE_END every 25 min all night, char
+// never went linkdead) and the next device couldn't find it to rejoin, so it opened a
+// second session and took the character over (2026-12-14 08:30 ET).
+// Reopen = mark it live again and re-register it. Refused if another live session
+// already owns this token or this (user, character) — then there is nothing to revive.
+function reopenSession(session) {
+  if (!session.closed) return true;
+  const key = (session.userId && session.characterId) ? `${session.userId}:${session.characterId}` : null;
+  const tokenOwner = sessions.get(session.token);
+  const charOwner = key ? userCharacterSessions.get(key) : null;
+  if ((tokenOwner && tokenOwner !== session) || (charOwner && charOwner !== session.token && sessions.has(charOwner))) {
+    logSessionEvent('SESSION_REOPEN_REFUSED', {
+      token: session.token ? session.token.substring(0, 8) : null,
+      user: session.userId, char: effectiveCharName(session),
+      owner: (tokenOwner && tokenOwner !== session) ? 'token' : 'character'
+    });
+    return false;
+  }
+  session.closed = false;
+  session.explicitDisconnect = false;
+  session._loginAuditPending = true;
+  sessions.set(session.token, session);
+  if (key) userCharacterSessions.set(key, session.token);
+  logSessionEvent('SESSION_REOPEN', {
+    token: session.token ? session.token.substring(0, 8) : null,
+    user: session.userId, char: effectiveCharName(session)
+  });
+  return true;
+}
+
 function connectToMud(session) {
+  if (session.closed && !reopenSession(session)) {
+    sendToClient(session, { type: 'system', message: 'This session has ended and the character is connected from another session. Reload the page to join it.' });
+    return;
+  }
   // If the browser reconnected during the post-deploy restore window, its session
   // carries a fresh/drifted token; switch to the persisted stable bridgeToken so we
   // RESUME the live socket here instead of fresh-logging-in. No-op outside that window.

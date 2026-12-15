@@ -13,6 +13,12 @@
  *   F2  same, but the client sends its name on "Connected to" → NO session_new
  *   F4  a command typed while the MUD is disconnected → mud_reconnect + notice,
  *       held, and sent once logged back in (was: silently dropped)
+ *   F5  idle auto-#end closes the session, the player types (TYPED_RECONNECT) and is
+ *       logged back in → the session must be LIVE again: a second #end closes it.
+ *       Was: the reconnect ran on the closed object, every later #end was a no-op and
+ *       the char never went linkdead (2026-12-13 zombie → 12-14 takeover).
+ *   F6  …and a second device (new token, same char) then JOINS it (SESSION_REKEY), not
+ *       SESSION_NEW + a second MUD login that takes the character over
  *   F3  a late duplicate auto-login name (loginName) at the password prompt is
  *       DROPPED, not taken as the password; the real password then logs in
  *
@@ -53,7 +59,7 @@ function startMock() {
 }
 function spawnBridge(log) { const c = spawn('node', [BRIDGE_JS], { env: { ...process.env, BRIDGE_PORT: String(BRIDGE_PORT) }, cwd: '/opt/wmt' }); c.stdout.on('data', d => { log.push(d.toString()); if (process.env.VERBOSE) process.stdout.write('[bridge] ' + d); }); return c; }
 function spawnServer(mockPort, log, label) {
-  const env = { ...process.env, WMT_LOGIN_FALLBACK_MS: '3000', PORT: String(PORT), ADMIN_KEY, PHP_SESSIONS_URL: `http://127.0.0.1:${mockPort}/persistent_sessions.php`, WMT_DB_PATH: DB_PATH, MUD_HOST, MUD_PORT, BRIDGE_URL: `ws://localhost:${BRIDGE_PORT}`, NODE_ENV: 'production' };
+  const env = { ...process.env, WMT_LOGIN_FALLBACK_MS: '3000', AUTO_END_IDLE_GRACE_MS: '0', PORT: String(PORT), ADMIN_KEY, PHP_SESSIONS_URL: `http://127.0.0.1:${mockPort}/persistent_sessions.php`, WMT_DB_PATH: DB_PATH, MUD_HOST, MUD_PORT, BRIDGE_URL: `ws://localhost:${BRIDGE_PORT}`, NODE_ENV: 'production' };
   const c = spawn('node', [SERVER_JS], { env, cwd: '/opt/wmt' });
   c.stdout.on('data', d => { log.push(d.toString()); if (process.env.VERBOSE) process.stdout.write(`[${label}] ` + d); });
   c.stderr.on('data', d => { if (process.env.VERBOSE) process.stderr.write(`[${label} ERR] ` + d); });
@@ -163,6 +169,54 @@ async function main() {
     const sent = await waitFor(() => /What\? \\?"xyzzy/.test(since(m)), 5000);
     if (told && notice && sent) ok('F4: typed while disconnected → reconnect requested, command sent after login');
     else bad('F4: typed reconnect', `mud_reconnect=${told} notice=${notice} commandSentAfterLogin=${sent}`);
+
+    // F5
+    await sleep(800);
+    c.send('set_aliases', { aliases: [{ id: 'f5', pattern: 'goidle', replacement: '#end', matchType: 'exact', enabled: true, class: '' }] });
+    await sleep(500);
+    sm = slob().length;
+    c.send('command', { command: 'goidle' });
+    const closed1 = await waitFor(() => /SESSION_CLOSE:.*serverside #end/.test(slob().slice(sm)), 5000);
+    await sleep(800);
+    c.send('command', { command: '__realbanner' }); await sleep(300);   // dropped (closed) — harmless
+    mm = c.msgs.length; m = c.raw.length;
+    c.send('command', { command: 'plugh' });
+    await waitFor(() => msgsSince(mm).some(x => x.type === 'mud_reconnect'), 4000);
+    c.send('set_server', { host: 'localhost', port: 4000 });
+    await waitFor(() => /Connected to/.test(since(m)), 5000); await sleep(500);
+    c.send('command', { command: 'fbrunner', loginName: true });
+    await waitFor(() => since(m).includes('Password:'), 4000);
+    c.send('command', { command: 'pw5' });
+    const back = await waitFor(() => since(m).includes('Welcome back'), 5000); await sleep(600);
+    c.send('set_aliases', { aliases: [{ id: 'f5', pattern: 'goidle', replacement: '#end', matchType: 'exact', enabled: true, class: '' }] });
+    await sleep(500);
+    sm = slob().length;
+    c.send('command', { command: 'goidle' });
+    const closed2 = await waitFor(() => /SESSION_CLOSE:.*serverside #end/.test(slob().slice(sm)), 5000);
+    if (closed1 && back && closed2) ok('F5: session reopened after typed reconnect — a later idle #end closes it again');
+    else bad('F5: reopen after #end', `firstClose=${closed1} loggedBackIn=${back} secondCloseWorked=${closed2}`);
+
+    // F6: after another #end → typed reconnect → login, a SECOND device (new token, same
+    // user+char) must JOIN this session (rekey), not open its own and take the char over.
+    await sleep(800);
+    mm = c.msgs.length; m = c.raw.length;
+    c.send('command', { command: 'xyzzy2' });
+    await waitFor(() => msgsSince(mm).some(x => x.type === 'mud_reconnect'), 4000);
+    c.send('set_server', { host: 'localhost', port: 4000 });
+    await waitFor(() => /Connected to/.test(since(m)), 5000); await sleep(500);
+    c.send('command', { command: 'fbrunner', loginName: true });
+    await waitFor(() => since(m).includes('Password:'), 4000);
+    c.send('command', { command: 'pw6' });
+    await waitFor(() => since(m).includes('Welcome back'), 5000); await sleep(800);
+    sm = slob().length;
+    const B = crypto.randomBytes(32).toString('hex');
+    const c2 = await connect();
+    c2.send('auth', { token: B, userId: USER, characterId: CHAR, characterName: 'FbRunner', packetPatch: 0, autoReconnect: true });
+    await waitFor(() => /SESSION_(REKEY|NEW)/.test(slob().slice(sm)), 6000); await sleep(500);
+    const after = slob().slice(sm);
+    try { c2.ws.close(); } catch (e) {}
+    if (/SESSION_REKEY:.*oldToken=/.test(after) && !/SESSION_NEW:/.test(after)) ok('F6: second device joins the reopened session (rekey, no second login)');
+    else bad('F6: second device join', after.split('\n').filter(l => /SESSION_(REKEY|NEW|RESUME)/.test(l)).join(' | ').slice(0, 300));
   } finally { done(); }
 
   function done() {

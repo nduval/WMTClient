@@ -1147,10 +1147,29 @@ class WMTClient {
                 // spawns more duplicate-login attempts (the 2026-06-02 lockout
                 // symptom). Detect it, stop auto-login, tell the user how to recover.
                 // (Linkdead is the reconnectable case — 3K relinks you — leave it.)
+                //
+                // BUT (2026-12-14): 3K prints that same line and then TAKES THE CHARACTER
+                // OVER ("welcomes you back from linkdeath") — every logged occurrence since
+                // June (3/3) ended in relink_complete within a second. Declaring the
+                // conflict on the line itself told Nathan "auto-login stopped" while he was
+                // in fact logged in, and left auto-reconnect switched off. So wait: only
+                // declare it if no takeover follows; a takeover clears it.
                 if (!this.loginBlocked && data.line) {
                     const lc = data.line.replace(/\x1b\[[0-9;]*m/g, '');
                     if (/currently logged in and active/i.test(lc)) {
-                        this.handleActiveLoginConflict();
+                        this.passwordSent = true;   // never auto-send the password into it meanwhile
+                        if (this._activeConflictTimer) clearTimeout(this._activeConflictTimer);
+                        this._activeConflictTimer = setTimeout(() => {
+                            this._activeConflictTimer = null;
+                            this.handleActiveLoginConflict();
+                        }, 6000);
+                    }
+                }
+                if (data.line && data.line.includes('welcomes you back from linkdeath')) {
+                    if (this._activeConflictTimer) { clearTimeout(this._activeConflictTimer); this._activeConflictTimer = null; }
+                    if (this.loginBlocked) {    // declared already (late takeover): we are in — undo the block
+                        this.loginBlocked = false;
+                        if (this.connection) this.connection.mudLinkDead = false;
                     }
                 }
 
