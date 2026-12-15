@@ -56,6 +56,7 @@ making claims or writing code.
 |---|---|
 | `glitch/server.js` | `memory/regression-checklist.md`, `memory/admin_alias_endpoint.md`, `memory/feedback_db_is_source_of_truth.md` |
 | Reconnect / bridge / session / token / resume / persist (in `glitch/server.js` or `glitch/bridge.js`) | `docs/connection-issues/005-resilience-identity-model-and-lockout.md` (READ FIRST — the whole-system model), `memory/bug_bridge_resume_miss_orphan_lockout.md`, plus `docs/connection-issues/001`–`004` |
+| ANY login / name-send / password / `session_new` / `pendingReconnect` / login-gate / fallback code (client OR server) | `docs/connection-issues/006-single-login-owner.md` (READ FIRST — inventory of every login sender), `docs/connection-issues/005`, `memory/bug_double_name_send_on_relogin.md`. **If your fix adds another login guard/window/debounce, STOP — that is the 2026-12-15 failure; the fix is ownership (006), not another patch.** |
 | `assets/js/app.js` (preferences) | The "Adding a Preference Touches THREE Files" section below |
 | Any DB schema or migration claim | `memory/admin_alias_endpoint.md`, `memory/feedback_db_is_source_of_truth.md`, `memory/feedback_use_admin_endpoints_for_user_data.md`, `memory/bug_characters_not_synced_to_lightsail_db.md` |
 | A `.tin` file (TinTin++ scripts) | `tintin-reference/parsing.md`, `tintin-reference/README.md`, `memory/feedback_lint_tin_files_via_ttrun.md` |
@@ -73,12 +74,12 @@ context-loading pass on the listed files before any work.
 
 ## IMPORTANT: Session Resilience — the big picture (read before ANY reconnect/bridge work)
 
-**STATUS (2026-06-03):** The core defect is FIXED in prod (commit e1e16a9): the bridge
-socket is now keyed by a stable `session.bridgeToken`, never the mutable session token.
-Bridge-mode is covered by `tests/sandbox/test_bridge_rekey_resume.js` in the deploy
-gate. Still-open defense-in-depth (does NOT reopen the lockout): bridge orphan-reaper +
-char-dedup (needs a wmt-bridge restart) and client takeover/linkdead handling. Details +
-the full identity model: `docs/connection-issues/005-resilience-identity-model-and-lockout.md`.
+**STATUS (2026-12-15):** wmt-server restarts/deploys resume live players without
+kicking them (bridge keyed by a stable `session.bridgeToken`; gated by
+`tests/sandbox/test_bridge_rekey_resume.js`). **OPEN: login has no single owner** —
+every attached browser and the server can each type the name/password. Design:
+`docs/connection-issues/006-single-login-owner.md`. Full identity model:
+`docs/connection-issues/005-resilience-identity-model-and-lockout.md`.
 
 **What the feature is for:** a player must NEVER lose their MUD session or
 in-game state from a browser close, network blip, mobile app-switch, or a
@@ -103,10 +104,12 @@ duplicate → the original socket orphans (no reaper) → the character is stuck
 `docs/connection-issues/005-resilience-identity-model-and-lockout.md`.
 
 **Rules:**
-- Do NOT restart `wmt-server` during a user's active session without their OK; a
-  restart is only seamless if the resume-by-stable-identity path is intact.
-- Prefer client-only deploys (`deploy.py auto` skips the wmt-server restart when
-  server.js is unchanged). NEVER restart `wmt-bridge` (linkdeath for everyone).
+- Restarting `wmt-server` is normal and doesn't kick players. Never ask about deploy
+  timing; someone is always on. If a deploy ever does boot someone, that's a resume
+  bug to fix, not a reason to wait. NEVER restart `wmt-bridge` (linkdeath for everyone).
+- Login / name-send / password changes: read 005 + 006 first and name them in your
+  reply. If the fix is another guard/window/debounce, stop and propose ownership
+  instead. Before shipping one, show Nathan the sandbox scenario that proves it.
 - Recovery for a stuck char: `GET /sessions` (admin key from the service env) is
   ground truth; any MUD socket not owned by a `/sessions` entry is a provable
   orphan you can `ss -K`. Do NOT guess orphans from TCP byte counters.
@@ -117,13 +120,15 @@ duplicate → the original socket orphans (no reaper) → the character is stuck
 
 ---
 
-## IMPORTANT: Always Deploy
+## IMPORTANT: Deploying
 
-**After making ANY code changes, run `python deploy.py all` immediately.** Do not wait for the user to ask. This deploys to both IONOS (PHP/JS/CSS) and Lightsail (WebSocket proxy). It's safe to run even if only one side changed. (For PHP/JS/CSS-only changes, `deploy.py ionos` is fine and avoids a wmt-server restart — preferable during live play.)
+Deploy with `python deploy.py auto`: it ships only what changed (IONOS for PHP/JS/CSS,
+Lightsail for server.js) and restarts wmt-server only when server.js changed. When work
+is approved and done, finishing includes deploying it.
 
-The deploy script **auto-commits tracked changes** before deploying (for easy rollback). Use `--no-commit` to skip. Only tracked files are staged (`git add -u`) — untracked files are never committed automatically.
+The deploy script **auto-commits tracked changes** before deploying (for easy rollback). Use `--no-commit` to skip. Only tracked files are staged (`git add -u`) — untracked files are never committed automatically, so `git add` new files before deploying.
 
-**Gate once.** Don't pre-run `deploy.py test` when a deploy will follow — `all`/`lightsail` run the same 44 suites. If a full gate did already pass (e.g. you gated while waiting for the restart OK), deploy with `--reuse-gate` [MINUTES, default 30]: it skips the sandbox when the recorded green gate is young enough and every gated file is byte-identical (`.gate_pass.json`). Any edit invalidates it.
+**Gate once.** Don't pre-run `deploy.py test` when a deploy will follow — the deploy runs the same gate suites. If a full gate did already pass, deploy with `--reuse-gate` [MINUTES, default 30]: it skips the sandbox when the recorded green gate is young enough and every gated file is byte-identical (`.gate_pass.json`). Any edit invalidates it.
 
 **NEVER restart `wmt-bridge`.** Bridge.js holds the raw TCP connections to the MUD for every user. Restarting it causes instant linkdeath for ALL connected players. `deploy.py all` and `deploy.py lightsail` are safe — they only restart `wmt-server` while bridge preserves connections. Do not run `deploy.py bridge`, `systemctl restart wmt-bridge`, or any command that stops/restarts the bridge service unless the user explicitly asks for it.
 
@@ -145,8 +150,6 @@ Before running `git add -A` or committing, verify no secrets are being staged.
 
 **Before modifying `server.js` or `app.js`, read `memory/regression-checklist.md` for the full list.** These behaviors have been tested and confirmed working. Any change that touches these areas MUST be verified against the checklist.
 
-**Stable baseline tag: `stable-secbot-v1`** — Use `git diff stable-secbot-v1` to review what changed since last known-good state.
-
 Critical behaviors (summary — see checklist for details):
 1. **Sequential #var/#math in alias chains** — `serverProcessInlineCommand()` runs DURING `expandCommandWithAliases`, not after. `#var x 1;dostep$x` must see updated `$x`.
 2. **Variable sync race protection** — `set_variables` handler merges with 2s timestamp window. Server-modified vars (`_varServerModified`) are NOT overwritten by stale client sync.
@@ -155,7 +158,7 @@ Critical behaviors (summary — see checklist for details):
 5. **`!command` passes through to MUD** — NOT intercepted. 3K uses `!` for background execution.
 6. **Trigger execution sends movement** — `expandCommandWithAliases` in trigger forEach fully expands alias chains (secwalk→secstepN→direction+kill) in one synchronous pass.
 
-**When in doubt, deploy and test `secon` on Beowulf. If the bot steps through rooms correctly, the core pipeline is intact.**
+**When in doubt, run the gate.** After a deploy, `secon` on Beowulf stepping through rooms is a smoke test for the command pipeline only. It says nothing about login/resume.
 
 ---
 

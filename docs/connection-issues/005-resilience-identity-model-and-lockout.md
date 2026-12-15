@@ -1,5 +1,11 @@
 # 005 — Session-resilience identity model & the deploy lockout (2026-06-02)
 
+> **ADDENDUM (2026-12-15): this doc covers the CONNECTION half of the model only.** The
+> LOGIN half — who types the name/password into a fresh MUD socket — was never modelled,
+> and it is where 003 (double-charname) keeps recurring: every attached browser AND the
+> server can each send the login. Inventory + proposed single owner:
+> [006-single-login-owner.md](006-single-login-owner.md). Read it before any login change.
+
 > **ADDENDUM (2026-06-13, commit a7f0573):** the persist TRANSPORT was rebuilt.
 > The PHP store (`api/persistent_sessions.php`) is no longer primary — session
 > state now persists synchronously to a local SQLite table (`persisted_sessions`
@@ -172,9 +178,10 @@ churned. The deploy was the trigger; the fragility is the cause.
 - G5 [DROPPED]: char-dedup unnecessary — the stable bridgeToken already prevents a
   duplicate connection per character.
 
-## Operational rule reaffirmed
+## Operational rule (updated 2026-12-15)
 
-Restarting wmt-server is NOT truly zero-downtime while G1–G7 stand. Do not deploy
-server.js during a user's active session without their go; prefer client-only
-deploys (`deploy.py auto` skips the wmt-server restart when server.js is unchanged).
-See [[feedback_session_continuity_and_regression]].
+wmt-server restarts resume live players and are a normal part of deploying; don't ask
+about deploy timing (someone is always on). A deploy that boots someone is a resume bug
+to fix. Never restart wmt-bridge. The open problem in this subsystem is login ownership:
+see `006-single-login-owner.md`. (The 2026-06 wording here, "Do not deploy server.js
+during a user's active session without their go", is retired.)
