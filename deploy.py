@@ -473,7 +473,7 @@ def deploy_test_server(restart_server=True):
     run_cmd(f'{ssh_cmd} "sudo rm -rf /tmp/phpsrc && mkdir -p /tmp/phpsrc"',
                    shell=True, capture_output=True, text=True)
     php_ok = True
-    for d in ('includes', 'config', 'api'):
+    for d in ('includes', 'config', 'api', 'app.php'):   # app.php: AuthTicket mints with its code
         ld = BASE_DIR / d
         if not ld.exists():
             continue
@@ -567,11 +567,11 @@ def deploy_test_server(restart_server=True):
 CLIENT_SUITE_SCRIPTS = {
     'test_var_sync_flush.js', 'test_var_class_scope.js', 'test_reconnect_gate.js',
     'test_login_conflict.js', 'test_resume_startup_guard.js',
-    'test_typed_var_routing.js', 'test_read_over_socket.js',
+    'test_typed_var_routing.js', 'test_read_over_socket.js', 'test_auth_ticket.js',
 }
 # Suites that exercise PHP (PhpLogin boots php -S over includes/+config/+api;
 # ScriptBackup is a pure PHP CLI test of functions.php). Relevant to a PHP change.
-PHP_SUITE_SCRIPTS = {'test_php_login.js', 'test_script_backup.php', 'test_discord_webhook_url.php', 'test_read_over_socket.js'}
+PHP_SUITE_SCRIPTS = {'test_php_login.js', 'test_script_backup.php', 'test_discord_webhook_url.php', 'test_read_over_socket.js', 'test_auth_ticket.js'}
 
 
 def relevant_test_scripts(files):
@@ -792,6 +792,9 @@ def run_test_suites(only_scripts=None):
         # the session cookie (Mac-laptop red lines) still loads scripts. Real php -S
         # scripts.php + server + client VM checks. Negative-controlled (S1/P1).
         ('ReadOverSocket', 'test_read_over_socket.js'),
+        # Signed auth ticket, phase 1 (2026-12-24): app.php signs the page identity,
+        # the server verifies + logs AUTH_TICKET and still accepts everyone.
+        ('AuthTicket', 'test_auth_ticket.js'),
     ]
 
     # Relevant-subset gate: run only the suites for what changed (client/PHP-only

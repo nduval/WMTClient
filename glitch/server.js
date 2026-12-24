@@ -2591,6 +2591,37 @@ async function fetchCharacterPassword(userId, characterId) {
 }
 
 /**
+ * Verify the signed identity app.php issues with each page (WMT_CONFIG.wsTicket):
+ *   base64url(token|userId|characterId|isWizard|issuedAt) "." base64url(HMAC-SHA256(ADMIN_KEY, payload))
+ * Returns { status: 'ok'|'missing'|'invalid'|'mismatch'|'expired'|'nokey', claims }.
+ * Local check only — no PHP round trip, so resume after a deploy can't gain a new
+ * failure mode. Enforcement is opt-in (WS_AUTH_ENFORCE=1); otherwise it's logged.
+ */
+const WS_TICKET_MAX_AGE_S = 30 * 24 * 3600;
+function verifyWsTicket(data) {
+  if (!ADMIN_KEY) return { status: 'nokey' };
+  const t = typeof data.ticket === 'string' ? data.ticket : '';
+  if (!t) return { status: 'missing' };
+  const dot = t.indexOf('.');
+  if (dot < 1) return { status: 'invalid' };
+  const crypto = require('crypto');
+  let payload, sig;
+  try {
+    payload = Buffer.from(t.slice(0, dot), 'base64url').toString('utf8');
+    sig = Buffer.from(t.slice(dot + 1), 'base64url');
+  } catch (e) { return { status: 'invalid' }; }
+  const want = crypto.createHmac('sha256', ADMIN_KEY).update(payload).digest();
+  if (sig.length !== want.length || !crypto.timingSafeEqual(sig, want)) return { status: 'invalid' };
+  const [token, userId, characterId, wiz, issuedAt] = payload.split('|');
+  const claims = { token, userId, characterId, isWizard: wiz === '1', issuedAt: parseInt(issuedAt, 10) || 0 };
+  if (token !== data.token || userId !== (data.userId || '') || characterId !== (data.characterId || '')) {
+    return { status: 'mismatch', claims };
+  }
+  if (Date.now() / 1000 - claims.issuedAt > WS_TICKET_MAX_AGE_S) return { status: 'expired', claims };
+  return { status: 'ok', claims };
+}
+
+/**
  * Fetch one script file for a session's own (user, character) from scripts.php
  * using the admin key. Resolves to scripts.php's JSON ({success, filename, content}
  * or {success:false, error}); rejects only on transport failure, so the caller can
@@ -8085,6 +8116,20 @@ wss.on('connection', (ws, req) => {
             ws.send(JSON.stringify({ type: 'error', message: 'Invalid auth token' }));
             ws.close();
             return;
+          }
+
+          // Signed-identity check (phase 1: observe only — every connection is
+          // still accepted; the result is logged so stale/odd clients show up).
+          {
+            const tv = verifyWsTicket(data);
+            logSessionEvent('AUTH_TICKET', {
+              status: tv.status,
+              token: token.substring(0, 8),
+              user: userId,
+              char: characterName || characterId,
+              ip: clientIp,
+              clientVersion: data.clientVersion || 'unknown',
+            });
           }
 
           // Check IP ban

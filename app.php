@@ -71,6 +71,15 @@ if (!isset($_SESSION['ws_tokens'][$characterId])) {
 
 $wsToken = $_SESSION['ws_tokens'][$characterId];
 
+// Signed identity for the WebSocket auth message: wmt-server verifies it with
+// the shared admin key (see verifyWsTicket in glitch/server.js).
+$wsTicket = '';
+if (defined('RENDER_ADMIN_KEY') && RENDER_ADMIN_KEY) {
+    $ticketPayload = implode('|', [$wsToken, (string)$userId, (string)$characterId, $isWizard ? '1' : '0', (string)time()]);
+    $b64url = function ($s) { return rtrim(strtr(base64_encode($s), '+/', '-_'), '='); };
+    $wsTicket = $b64url($ticketPayload) . '.' . $b64url(hash_hmac('sha256', $ticketPayload, RENDER_ADMIN_KEY, true));
+}
+
 // Log token resolution for debugging session issues
 $tokenShort = substr($wsToken, 0, 8) . '...';
 $hadCookie = isset($_COOKIE[$tokenCookieName]) ? 'yes' : 'no';
@@ -870,6 +879,7 @@ setcookie($tokenCookieName, $wsToken, [
             csrfToken: '<?= generateCsrfToken() ?>',
             newMudChar: '<?= htmlspecialchars($newMudChar, ENT_QUOTES) ?>',
             wsToken: '<?= $wsToken ?>',
+            wsTicket: '<?= $wsTicket ?>',
             isWizard: <?= $isWizard ? 'true' : 'false' ?>,
             isAdmin: <?= $isAdmin ? 'true' : 'false' ?>
         };

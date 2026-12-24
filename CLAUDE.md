@@ -24,11 +24,24 @@ of these, stop and do these first. These are scars from real sessions; see
 - For churn-prone subsystems (reconnect / bridge / resume / DB / auth), read the
   governing whole-system doc FIRST (see the context-loading table below) before
   touching code.
-- When there's a real trade-off, surface it — don't barrel into the first fix.
 - When updating memory after work, document what was NOT covered as explicitly
   as what was.
 
-**Everything below is secondary to these two.**
+### 3. Trace to the FIRST thing that went wrong — then decide
+- A mechanism that explains the symptom is not the root cause. Keep asking
+  "and why did THAT happen?" until you reach the first broken thing (a code
+  defect, an outside system, a bad input), each link backed by a log/code/DB
+  line. Fix that link, not a downstream one — if what you'd fix "works 99% of
+  the time", keep going up. (2026-12-24: I stopped at a class-stack race; the
+  real first link was a long-idle laptop tab losing its cookie.)
+- When the evidence points to one right fix, build it — no menus. Ask only for
+  a genuine trade-off (e.g. patch vs. structure on churn-prone code) or an
+  approval (deploy, destructive, affects other users).
+- Memory and these notes say where to look and how Nathan works. They are NOT
+  evidence of today's cause — an old bug story that fits is a hypothesis to
+  check against today's logs, not an answer.
+
+**Everything below is secondary to these three.**
 
 ---
 
@@ -63,8 +76,10 @@ making claims or writing code.
 | New TinTin++ verb handler | `memory/feedback_porting_commands.md`, `memory/feedback_check_callers_first.md` |
 | Anything someone reported as a bug | Grep `memory/` for related bug_*.md and feedback_*.md files |
 
-**When in doubt**: read the relevant `feedback_*.md` files in `memory/`.
-They are scars from prior sessions and represent the highest-value context.
+This table is about how to change an area SAFELY. It is not a diagnosis
+shortlist: find the cause from today's data first (cardinal rule 3), then read
+what governs the code you'll change. Notes go stale — check dates and verify
+anything they claim against current code.
 
 **To force a comprehensive context load at session start**: the user can
 type "read all relevant memory before starting" and I will do a full
@@ -81,27 +96,16 @@ every attached browser and the server can each type the name/password. Design:
 `docs/connection-issues/006-single-login-owner.md`. Full identity model:
 `docs/connection-issues/005-resilience-identity-model-and-lockout.md`.
 
-**What the feature is for:** a player must NEVER lose their MUD session or
-in-game state from a browser close, network blip, mobile app-switch, or a
-**server deploy**. `bridge.js` holds the raw MUD TCP and is never restarted;
-`wmt-server` is disposable and re-attaches ("resume") after a restart; state is
-persisted (DB for triggers/aliases/tickers; PHP store + 30s snapshots for
-token/bridgeToken/vars/delays/chat); the browser auto-reconnects.
+**What it's for:** a player never loses their MUD session from a browser close,
+blip, app-switch or **server deploy**. `bridge.js` holds the MUD TCP and is never
+restarted; `wmt-server` is disposable and resumes. **The invariant:** at most one
+live MUD connection per (user, character), always found by the stable
+`bridgeToken`, never the mutable session token. Details and failure history: 005.
 
-**The ONE invariant everything depends on:** *at most one live MUD connection per
-(userId, characterId), and every resume must find it by a STABLE bridge identity —
-never by the mutable session token.* Three identities must stay coherent: the
-**session token** (mutable — rekeys on new device/tab, cookie loss, PHP GC), the
-**bridgeToken** (stable key bridge uses for the TCP socket), and **(user,
-character)** (the MUD allows only ONE live connection per character — a duplicate
-is rejected "already logged in and active" or evicts the first).
-
-**How it bites when violated (the 2026-06-02 lockout):** if the bridge connection
-ever gets keyed by the *mutable* session token, a rekey + reconnect makes resume
-look up the wrong token → miss → the server *fresh-logs-in* → 3K rejects/evicts the
-duplicate → the original socket orphans (no reaper) → the character is stuck
-"logged in and active" and the user is locked out of their own char. Full analysis:
-`docs/connection-issues/005-resilience-identity-model-and-lockout.md`.
+**OPEN security item (2026-12-24) in WS auth** — read the LOCAL-ONLY
+`docs/security/ws-auth-trust-2026-12-24.md` before touching the `auth` handler.
+This repo is PUBLIC: unfixed security findings and their probes stay out of git
+(`docs/security/` is in `.git/info/exclude`); describe them in commits only once fixed.
 
 **Rules:**
 - Restarting `wmt-server` is normal and doesn't kick players. Never ask about deploy
@@ -199,3 +203,6 @@ Project reference detail lives in `docs/claude-reference/` to keep this file foc
 | `troubleshooting.md` | Common issues and solutions |
 | `protocols.md` | MIP, TCP packet handling, ANSI colors, telnet |
 | `architecture.md` | Session persistence, triggers, multi-server, mobile UI |
+
+**Investigating anything a player saw:** start with `python tools/timeline.py <char> <startUTC> <endUTC>` —
+one UTC-ordered view of the char's JSONL + wmt-server journal + IONOS auth.log.

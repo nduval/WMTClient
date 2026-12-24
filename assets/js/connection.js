@@ -13,6 +13,7 @@ class MudConnection {
     constructor(options = {}) {
         this.wsUrl = options.wsUrl || `ws://${window.location.hostname}:8080`;
         this.wsToken = options.wsToken || null;  // Session token for reconnection
+        this.wsTicket = options.wsTicket || null;  // Signed identity from app.php (server verifies)
         this.userId = options.userId || null;    // User ID for multi-device session management
         this.characterId = options.characterId || null;  // Character ID for multi-device session management
         this.characterName = options.characterName || null;  // Character name for admin display
@@ -96,6 +97,7 @@ class MudConnection {
                 this.socket.send(JSON.stringify({
                     type: 'auth',
                     token: this.wsToken,
+                    ticket: this.wsTicket,
                     userId: this.userId,
                     characterId: this.characterId,
                     characterName: this.characterName,

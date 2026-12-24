@@ -806,6 +806,7 @@ class WMTClient {
         this.connection = new MudConnection({
             wsUrl: wsUrl,
             wsToken: wsToken,
+            wsTicket: window.WMT_CONFIG?.wsTicket || null,
             userId: userId,
             characterId: characterId,
             characterName: characterName,
