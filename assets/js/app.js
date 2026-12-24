@@ -1050,6 +1050,11 @@ class WMTClient {
 
     onMessage(data) {
         switch (data.type) {
+            case 'script_content': {
+                const done = this._scriptReqs && this._scriptReqs.get(data.reqId);
+                if (done) { this._scriptReqs.delete(data.reqId); done(data); }
+                break;
+            }
             case 'mud':
                 // Check for password prompt and auto-send password.
                 // Strip ANSI color codes BEFORE the substring match — a runaway
@@ -13207,6 +13212,38 @@ class WMTClient {
         return out;
     }
 
+    // Ask wmt-server to read a script file (it fetches scripts.php with the admin
+    // key). Why: on a long-idle Mac tab the browser's own background GETs arrive
+    // WITHOUT the session cookie (auth.log `_sm_byp ... cookie=NOT SET`) and #read
+    // fails with a red line until a hard refresh — while the WebSocket is fine.
+    // Resolves to scripts.php-shaped {success, filename, content|error}, or null
+    // = server can't answer (not connected / old server / PHP unreachable) so the
+    // caller falls back to the browser fetch.
+    readScriptViaSocket(filename) {
+        const conn = this.connection;
+        if (this._socketReadUnsupported || !conn || !conn.isConnected()) return Promise.resolve(null);
+        if (!this._scriptReqs) { this._scriptReqs = new Map(); this._scriptReqSeq = 0; }
+        const reqId = `rs${++this._scriptReqSeq}`;
+        return new Promise(resolve => {
+            const timer = setTimeout(() => {
+                this._scriptReqs.delete(reqId);
+                // No answer at all = a server without read_script. Stop asking for
+                // this page so later reads don't each wait out the timeout.
+                this._socketReadUnsupported = true;
+                resolve(null);
+            }, 10000);
+            this._scriptReqs.set(reqId, (msg) => {
+                clearTimeout(timer);
+                resolve(msg.unavailable ? null : { success: !!msg.success, filename: msg.filename, content: msg.content, error: msg.error });
+            });
+            if (!conn.send('read_script', { reqId, filename })) {
+                clearTimeout(timer);
+                this._scriptReqs.delete(reqId);
+                resolve(null);
+            }
+        });
+    }
+
     // #read {filename} - Load and execute TinTin++ script file
     async cmdRead(args) {
         if (args.length < 1) {
@@ -13227,13 +13264,19 @@ class WMTClient {
         const calledFrom = this._readStack.length ? this._readStack[this._readStack.length - 1] : null;
 
         try {
-            let res = await fetch(this.apiUrl(`api/scripts.php?action=get&filename=${encodeURIComponent(filename)}`));
-            // If session lost character selection, re-sync and retry once
-            if (res.status === 401) {
-                await this.syncCharacterSession();
+            // Server reads the file for us over the WebSocket (see readScriptViaSocket).
+            // Browser fetch is only the fallback when the server can't answer.
+            let data = await this.readScriptViaSocket(filename);
+            let res = { status: 200 };
+            if (!data) {
                 res = await fetch(this.apiUrl(`api/scripts.php?action=get&filename=${encodeURIComponent(filename)}`));
+                // If session lost character selection, re-sync and retry once
+                if (res.status === 401) {
+                    await this.syncCharacterSession();
+                    res = await fetch(this.apiUrl(`api/scripts.php?action=get&filename=${encodeURIComponent(filename)}`));
+                }
+                data = await res.json();
             }
-            const data = await res.json();
 
             // Auth failure after the one retry = the session is dead (the
             // laptop-sleep / reconnect "Failed to read script startup.tin,

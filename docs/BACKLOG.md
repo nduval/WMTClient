@@ -5,6 +5,27 @@
 > conversation MUST match this file. Born from the Phase-3 confusion: "step 1
 > shipped" read as "Phase 3 shipped" weeks later. If it's not DONE here, it's not done.
 
+## OPEN 2026-12-15 — Login has no owner (DESIGN AWAITING NATHAN) — `docs/connection-issues/006-single-login-owner.md`
+- State: Dec 12–14 deploys f9efad0/72f815b/ee5f7a4 REVERTED (d32c5e1, live = 76624b2 code).
+  mimic's Dec 12 fixes (login gate a1b1d16, fallback 3e7230c, ec79319, needrestart 76624b2) still live.
+- Recurrence 2026-12-15 00:27:56Z: two attached browsers both sent "elminster" 12ms apart → Incorrect password.
+- Server per-connection dedupe guard built + gated 1397/1397, then PARKED (`docs/parked/`, NOT deployed):
+  it is another patch; 006 proposes the server as the sole login owner instead.
+- 2026-12-15 Nathan: YES, server owns the login. Server step BUILT + PARKED as
+  `docs/parked/2026-12-15-server-owned-login-wip.patch` (+ `docs/parked/test_server_login.js`), sandbox only.
+  ServerLogin suite 5/5 (all 5 red on live code; L2 reproduces 12-15). Full gate 1388/1397: LoginGate G1/G3/G4,
+  LoginFallback F1, MipNamePromptGuard T1-T4, WizardReattachBiff T6 fail. Verified for LoginGate: server types the
+  name at the relink prompt, password fetch unavailable → "type your password" → the next command (`kill rat`)
+  becomes the password. REAL GAP: at a server-owned Password: prompt with no auto password, scripts/aliases can
+  be taken as the password (mimic's class, moved one prompt). Other 3 suites not yet analysed per test.
+  Also: sandbox servers call the PROD characters.php for passwords (403 with the test key) unless
+  PHP_CHARACTERS_URL is set — the parked patch adds that env override.
+- Open questions in 006: server fetches password per login OK? (answered yes); which device is 204.8.178.1;
+  unexplained 3K drop 0.5s after a resume (1/22) — look before the next server restart.
+- Still unsolved and back to pre-Dec-12 behaviour: red "can't read startup.tin" lines at work needing a hard
+  refresh (cookie `_sm_byp` stripped on the work network — filter unidentified).
+- Done 2026-12-15: stored password redacted from /var/log/wmt/2026-12-15/elminster.jsonl.7 (9 lines).
+
 ## SHIPPED 2d4bf7d 2026-11-27 (deployed 18:41:35Z) — Wizard auto-`biff` on reattach (MUD mail)
 - Deploy: 5 live chars, 3 RESTORE_BRIDGE_RESUME + 2 RESTORE_SKIP_ACTIVE, 0 password_fail; deployed
   server.js has the helper (grep 7 markers). LIVE PROOF on real 3K: Crolack (wizard) SESSION_RESUME

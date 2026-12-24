@@ -7,25 +7,54 @@
 require_once __DIR__ . '/../includes/auth.php';
 require_once __DIR__ . '/../includes/functions.php';
 
-initSession();
-requireAuth();
-
-// Block guest write operations
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    denyGuest();
+// Server-to-server script read (wmt-server, X-Admin-Key). #read goes over the
+// WebSocket and the server fetches the file here, so a browser whose background
+// GETs lose the session cookie (the Mac-laptop "Failed to read script" red
+// lines, 2026-12-24) can still load scripts. READ ONLY: action=get, GET only.
+$isAdminRead = false;
+if (!empty($_SERVER['HTTP_X_ADMIN_KEY'])) {
+    require_once __DIR__ . '/../config/config.php';
+    $configAdminKey = defined('RENDER_ADMIN_KEY') ? RENDER_ADMIN_KEY : null;
+    if (!$configAdminKey || !hash_equals($configAdminKey, (string)$_SERVER['HTTP_X_ADMIN_KEY'])) {
+        errorResponse('Invalid admin key', 403);
+    }
+    if ($_SERVER['REQUEST_METHOD'] !== 'GET' || ($_GET['action'] ?? '') !== 'get') {
+        errorResponse('Admin access is read-only (action=get)', 403);
+    }
+    $reqUserId = $_GET['user_id'] ?? '';
+    $reqCharacterId = $_GET['character_id'] ?? '';
+    if (!preg_match('/^[a-f0-9]{32}$/', $reqUserId) || !preg_match('/^[a-f0-9]{32}$/', $reqCharacterId)) {
+        errorResponse('user_id and character_id are required', 400);
+    }
+    $isAdminRead = true;
 }
 
-requireCharacter();
+if (!$isAdminRead) {
+    initSession();
+    requireAuth();
+
+    // Block guest write operations
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        denyGuest();
+    }
+
+    requireCharacter();
+}
 
 header('Content-Type: application/json');
 
-$userId = getCurrentUserId();
-$characterId = getCurrentCharacterId();
+$userId = $isAdminRead ? $reqUserId : getCurrentUserId();
+$characterId = $isAdminRead ? $reqCharacterId : getCurrentCharacterId();
 $characterPath = getCharacterDataPath($userId, $characterId);
 $scriptsPath = $characterPath . '/scripts';
 
-// Ensure scripts directory exists
-if (!is_dir($scriptsPath)) {
+if ($isAdminRead) {
+    // Never create directories for an admin read; an unknown char is a miss.
+    if (!is_dir($scriptsPath)) {
+        errorResponse('Script file not found');
+    }
+} elseif (!is_dir($scriptsPath)) {
+    // Ensure scripts directory exists
     mkdir($scriptsPath, 0755, true);
 }
 

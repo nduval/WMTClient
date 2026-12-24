@@ -567,11 +567,11 @@ def deploy_test_server(restart_server=True):
 CLIENT_SUITE_SCRIPTS = {
     'test_var_sync_flush.js', 'test_var_class_scope.js', 'test_reconnect_gate.js',
     'test_login_conflict.js', 'test_resume_startup_guard.js',
-    'test_typed_var_routing.js',
+    'test_typed_var_routing.js', 'test_read_over_socket.js',
 }
 # Suites that exercise PHP (PhpLogin boots php -S over includes/+config/+api;
 # ScriptBackup is a pure PHP CLI test of functions.php). Relevant to a PHP change.
-PHP_SUITE_SCRIPTS = {'test_php_login.js', 'test_script_backup.php', 'test_discord_webhook_url.php'}
+PHP_SUITE_SCRIPTS = {'test_php_login.js', 'test_script_backup.php', 'test_discord_webhook_url.php', 'test_read_over_socket.js'}
 
 
 def relevant_test_scripts(files):
@@ -787,6 +787,11 @@ def run_test_suites(only_scripts=None):
         # map follows every transition — incl. Nathan's "up from the Depths brings you back". Guards
         # the transition model for sections connected by non-compass exits. Skips if no map db.
         ('NamedExitTracking', 'test_named_exit_tracking.js'),
+        # #read OVER THE WEBSOCKET (2026-12-24): the server fetches scripts.php with
+        # the admin key for the session's own char, so a long-idle tab whose GETs lose
+        # the session cookie (Mac-laptop red lines) still loads scripts. Real php -S
+        # scripts.php + server + client VM checks. Negative-controlled (S1/P1).
+        ('ReadOverSocket', 'test_read_over_socket.js'),
     ]
 
     # Relevant-subset gate: run only the suites for what changed (client/PHP-only

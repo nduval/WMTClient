@@ -2081,6 +2081,10 @@ function sessionStoreTransport(urlObj) {
 // incident). Crash/SIGTERM persistence does the local write, once, not per-tick.
 const SNAPSHOT_INTERVAL_MS = Math.max(5000, parseInt(process.env.SNAPSHOT_INTERVAL_MS || '30000', 10) || 30000);
 const PHP_CHARACTERS_URL = 'https://client.wemudtogether.com/api/characters.php';
+// #read over the WebSocket: the server fetches the script file with the admin key
+// (2026-12-24 — a long-idle Mac tab's background GETs arrive without the session
+// cookie, so the browser's own scripts.php read fails with a red line).
+const PHP_SCRIPTS_URL = process.env.PHP_SCRIPTS_URL || 'https://client.wemudtogether.com/api/scripts.php';
 const PHP_DISCORD_PROXY_URL = 'https://client.wemudtogether.com/api/discord_proxy.php';
 const PHP_AUDIT_LOG_URL = 'https://client.wemudtogether.com/api/audit_log.php';
 
@@ -2584,6 +2588,31 @@ async function fetchCharacterPassword(userId, characterId) {
     console.error(`Failed to fetch password for ${userId}/${characterId}:`, e.message);
     return null;
   }
+}
+
+/**
+ * Fetch one script file for a session's own (user, character) from scripts.php
+ * using the admin key. Resolves to scripts.php's JSON ({success, filename, content}
+ * or {success:false, error}); rejects only on transport failure, so the caller can
+ * tell "file not found" (show it) from "couldn't reach PHP" (client falls back).
+ */
+function fetchScriptAdmin(userId, characterId, filename) {
+  const url = `${PHP_SCRIPTS_URL}?action=get&user_id=${encodeURIComponent(userId)}&character_id=${encodeURIComponent(characterId)}&filename=${encodeURIComponent(filename)}`;
+  const lib = url.startsWith('http:') ? http : https;
+  return new Promise((resolve, reject) => {
+    const req = lib.get(url, { headers: { 'X-Admin-Key': ADMIN_KEY }, timeout: 8000 }, (res) => {
+      let body = '';
+      res.on('data', chunk => body += chunk);
+      res.on('end', () => {
+        let parsed = null;
+        try { parsed = JSON.parse(body); } catch (e) { /* not JSON */ }
+        if (parsed && typeof parsed === 'object' && 'success' in parsed && res.statusCode !== 403) return resolve(parsed);
+        reject(new Error(`HTTP ${res.statusCode}`));
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('timed out')); });
+  });
 }
 
 /**
@@ -9385,6 +9414,28 @@ wss.on('connection', (ws, req) => {
           // Respond immediately - proves connection is alive
           ws.send(JSON.stringify({ type: 'health_ok' }));
           break;
+
+        case 'read_script': {
+          // #read over the WebSocket (see fetchScriptAdmin). Replies ONLY to the
+          // asking browser; never broadcast — other attached tabs didn't ask.
+          // Always the session's own user/character, never ids from the message.
+          const reqId = data.reqId;
+          const reply = (o) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'script_content', reqId, ...o })); };
+          const filename = typeof data.filename === 'string' ? data.filename : '';
+          if (!ADMIN_KEY || !session.userId || !session.characterId || !filename) {
+            reply({ unavailable: true, error: 'server read unavailable' });
+            break;
+          }
+          fetchScriptAdmin(session.userId, session.characterId, filename)
+            .then(r => reply(r.success
+              ? { success: true, filename: r.filename, content: r.content }
+              : { success: false, error: r.error || 'read failed' }))
+            .catch(e => {
+              console.error(`READ_SCRIPT_FAIL: char=${session.characterName || session.characterId} file=${filename} err=${e.message}`);
+              reply({ unavailable: true, error: e.message });
+            });
+          break;
+        }
 
         case 'reconnect':
           console.log('Reconnect requested');
