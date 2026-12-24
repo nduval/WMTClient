@@ -47,7 +47,7 @@ async function test(name, fn) {
 // Build a WMT-server-format MIP CAA marker (same encoding as test_self_alerts.js).
 function caaLine(channel, body, speaker = 'Someone') {
   const data = `${channel}~${channel}~${speaker}~${body}`;
-  const len = String(Buffer.byteLength(data, 'utf8')).padStart(3, '0');
+  const len = String(3 + Buffer.byteLength(data, 'utf8')).padStart(3, '0');   // length = code + data bytes (official spec)
   if (len.length !== 3) throw new Error(`MIP data too long (${len})`);
   return `__emit %99999${len}CAA${data}`;
 }

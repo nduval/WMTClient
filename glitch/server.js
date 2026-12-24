@@ -6026,6 +6026,11 @@ function noteOutgoingMovement(session, ec) {
     // of losing all but the last direction. Cap + age-drop keep it bounded.
     if (!session._moveQueue) session._moveQueue = [];
     session._moveQueue.push({ token, at: Date.now() });
+    // Separate queue for recording game room-to-room moves (noteGameMove), so the
+    // map reckoner's queue is untouched.
+    if (!session._gameMoveQueue) session._gameMoveQueue = [];
+    session._gameMoveQueue.push({ token, at: Date.now() });
+    if (session._gameMoveQueue.length > 64) session._gameMoveQueue = session._gameMoveQueue.slice(-64);
     if (session._moveQueue.length > 64) session._moveQueue = session._moveQueue.slice(-64);
     if (MAP_ENABLED_USERS.has(session.userId)) console.log(`[MAP-MOVE] queued ${token} (q=${session._moveQueue.length})`);
   }
@@ -6439,9 +6444,173 @@ function dispatchMapUpdate(session, force) {
   if (!mapDb || !session.mipStats) return;
   const mip = session.mipStats;
   if (mip.roomVnum) { sendMapContext(session, mip.roomVnum, force); return; }
+  // Game room number already bound to a map room → exact position, no reckoning.
+  const bound = mip.gameRoomId ? boundVnumFor(session, mip.gameRoomId) : null;
+  if (bound && mapStmts.getRoomByVnum.get(bound)) {
+    session._mapCandidates = null;
+    session._moveQueue = [];
+    sendMapContext(session, bound, force);
+    return;
+  }
+  const entered = !!session._bahEntry;
+  session._bahEntry = false;
   const r = reckonCurrentRoom(session);
-  if (r) { sendMapContext(session, r.vnum, force, r.uncertain); return; }
+  if (r) {
+    if (entered && !r.uncertain && mip.gameRoomId) learnGameRoom(session, mip.gameRoomId, r.vnum, false);
+    sendMapContext(session, r.vnum, force, r.uncertain);
+    return;
+  }
   sendUnmappedWithArea(session, mip.room);
+}
+
+// ── MIP framing helpers (official spec: https://3k.org/resources/mip-reference/) ──
+// The length field is 3+ digits and counts BYTES of the 3-letter code plus the data.
+// We decode the stream as UTF-8, where a byte that isn't valid UTF-8 became U+FFFD
+// (one byte on the wire); every other char counts its UTF-8 width. Checked against
+// live 3K frames 2026-12-24 (a box-drawing char = 3 bytes; a raw Latin-1 byte = 1).
+function mipCharBytes(cp) {
+  if (cp === 0xFFFD) return 1;
+  return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+}
+// Index in `str` where an element's data ends: `lenField` is the frame's length
+// (code + data bytes), `dataStart` the index just after the 3-letter code.
+function mipDataEnd(str, dataStart, lenField) {
+  let need = Math.max(0, lenField - 3), i = dataStart;
+  while (i < str.length && need > 0) {
+    const cp = str.codePointAt(i);
+    need -= mipCharBytes(cp);
+    i += cp > 0xFFFF ? 2 : 1;
+  }
+  return i;
+}
+// Split MIP data into fields: split at ~, then ^^ → ~ in each field (the game escapes
+// a typed ~ as ^^ so it can't be mistaken for a separator).
+function mipFields(data) {
+  return String(data).split('~').map(f => f.replace(/\^\^/g, '~'));
+}
+function mipUnescape(s) { return String(s).replace(/\^\^/g, '~'); }
+
+// ── Game room numbers (MIP 218 / BAH, sent by 3K from 2026-12-24) ──
+// The game's permanent room number is a different numbering from the map DB's vnums,
+// so we LEARN game id → map vnum: when dead-reckoning confidently places the player in
+// a map room whose name matches the room the game reported, on two separate entries,
+// the id is bound. Once bound, BAH puts the player on the map exactly (teleports and
+// same-named rooms included). A manual "I am here" click binds immediately. Every id
+// seen (any player) is recorded so the map data can be built from it later.
+const GAME_ROOM_BIND_HITS = 2;
+const gameRoomStmts = {};
+if (wmtDb) {
+  try {
+    wmtDb.exec(`
+      CREATE TABLE IF NOT EXISTS map_game_rooms (
+        game        TEXT NOT NULL,
+        game_id     INTEGER NOT NULL,
+        short       TEXT,
+        first_seen  TEXT,
+        last_seen   TEXT,
+        seen        INTEGER DEFAULT 0,
+        vnum        INTEGER,
+        vnum_source TEXT,
+        bound_at    TEXT,
+        cand_vnum   INTEGER,
+        cand_hits   INTEGER DEFAULT 0,
+        conflicts   INTEGER DEFAULT 0,
+        PRIMARY KEY (game, game_id)
+      )`);
+    gameRoomStmts.seen = wmtDb.prepare(`INSERT INTO map_game_rooms (game, game_id, short, first_seen, last_seen, seen)
+      VALUES (?, ?, ?, ?, ?, 1)
+      ON CONFLICT(game, game_id) DO UPDATE SET short = excluded.short, last_seen = excluded.last_seen, seen = seen + 1`);
+    gameRoomStmts.get = wmtDb.prepare('SELECT * FROM map_game_rooms WHERE game = ? AND game_id = ?');
+    gameRoomStmts.cand = wmtDb.prepare('UPDATE map_game_rooms SET cand_vnum = ?, cand_hits = ? WHERE game = ? AND game_id = ?');
+    gameRoomStmts.bind = wmtDb.prepare('UPDATE map_game_rooms SET vnum = ?, vnum_source = ?, bound_at = ?, cand_vnum = NULL, cand_hits = 0 WHERE game = ? AND game_id = ?');
+    gameRoomStmts.conflict = wmtDb.prepare('UPDATE map_game_rooms SET conflicts = conflicts + 1 WHERE game = ? AND game_id = ?');
+    // Room-to-room moves (any player), aggregated — no user/char stored. `cmd` is the
+    // command that reached the MUD after alias expansion ('' = no move command explains
+    // it: a teleport, a follow, a forced move). Raw material for our own map.
+    wmtDb.exec(`
+      CREATE TABLE IF NOT EXISTS map_game_exits (
+        game       TEXT NOT NULL,
+        from_id    INTEGER NOT NULL,
+        to_id      INTEGER NOT NULL,
+        cmd        TEXT NOT NULL,
+        seen       INTEGER DEFAULT 0,
+        first_seen TEXT,
+        last_seen  TEXT,
+        PRIMARY KEY (game, from_id, to_id, cmd)
+      )`);
+    gameRoomStmts.edge = wmtDb.prepare(`INSERT INTO map_game_exits (game, from_id, to_id, cmd, seen, first_seen, last_seen)
+      VALUES (?, ?, ?, ?, 1, ?, ?)
+      ON CONFLICT(game, from_id, to_id, cmd) DO UPDATE SET seen = seen + 1, last_seen = excluded.last_seen`);
+  } catch (e) {
+    console.error('map_game_rooms setup failed:', e.message);
+  }
+}
+function gameOf(session) { return session.targetPort === 3200 ? '3s' : '3k'; }
+function noteGameRoom(session, id, short) {
+  if (!id || !gameRoomStmts.seen) return;
+  try {
+    const now = new Date().toISOString();
+    gameRoomStmts.seen.run(gameOf(session), id, short || '', now, now);
+  } catch (e) { /* non-fatal */ }
+}
+// Called on each BAH, BEFORE the room number is updated: pair the move from the last
+// numbered room with the oldest queued movement command that is one of its exits.
+function noteGameMove(session, toId) {
+  const fromId = session._lastGameRoomId;
+  if (!toId) { session._gameMoveQueue = []; return; }            // unnumbered room: chain breaks
+  const now = Date.now();
+  let q = (session._gameMoveQueue || []).filter(m => now - m.at < 12000);
+  if (!fromId || fromId === toId || !gameRoomStmts.edge) { session._gameMoveQueue = q; return; }
+  const exits = new Set(String(session._lastGameRoomExits || '').split(/,\s*/)
+    .map(e => mapNormDir(e.trim().toLowerCase()) || e.trim().toLowerCase()).filter(Boolean));
+  let cmd = '';
+  while (q.length) {
+    const m = q.shift();
+    if (exits.has(m.token)) { cmd = m.token; break; }           // a move this room allows → it's the one
+  }
+  session._gameMoveQueue = q;
+  try {
+    const ts = new Date().toISOString();
+    gameRoomStmts.edge.run(gameOf(session), fromId, toId, cmd, ts, ts);
+  } catch (e) { /* non-fatal */ }
+}
+function boundVnumFor(session, id) {
+  if (!id || !gameRoomStmts.get) return null;
+  try {
+    const row = gameRoomStmts.get.get(gameOf(session), id);
+    return row && row.vnum ? row.vnum : null;
+  } catch (e) { return null; }
+}
+// Record that the map placed this game room at `vnum`. `manual` binds at once.
+function learnGameRoom(session, id, vnum, manual) {
+  if (!id || !vnum || !gameRoomStmts.get || !mapDb) return;
+  try {
+    const game = gameOf(session);
+    const row = gameRoomStmts.get.get(game, id);
+    if (!row) return;
+    const mapRoom = mapStmts.getRoomByVnum.get(vnum);
+    if (!mapRoom) return;
+    const now = new Date().toISOString();
+    if (manual) {
+      gameRoomStmts.bind.run(vnum, 'manual', now, game, id);
+      console.log(`[MAP-GAMEID] bind ${game}:${id} -> ${vnum} (manual)`);
+      return;
+    }
+    // Only bind when the map room's name is the room the game just reported.
+    const gameName = (session.mipStats.room || '').toLowerCase();
+    if (!gameName || String(mapRoom.name || '').toLowerCase() !== gameName) return;
+    if (row.vnum) {
+      if (row.vnum !== vnum) gameRoomStmts.conflict.run(game, id);
+      return;
+    }
+    const hits = row.cand_vnum === vnum ? (row.cand_hits || 0) + 1 : 1;
+    if (hits >= GAME_ROOM_BIND_HITS) {
+      gameRoomStmts.bind.run(vnum, 'reckon', now, game, id);
+      console.log(`[MAP-GAMEID] bind ${game}:${id} -> ${vnum} (reckon x${hits})`);
+    } else {
+      gameRoomStmts.cand.run(vnum, hits, game, id);
+    }
+  } catch (e) { /* non-fatal */ }
 }
 
 /**
@@ -6495,7 +6664,7 @@ function parseMipMessage(session, msgType, msgData) {
       break;
     }
     case 'CCF':
-      if (session._fileXfer) session._fileXfer.lines.push(msgData.replace(/\r$/, ''));
+      if (session._fileXfer) session._fileXfer.lines.push(mipUnescape(msgData.replace(/\r$/, '')));
       break;
     case 'CEF':
       if (session._fileXfer) {
@@ -6521,7 +6690,7 @@ function parseMipMessage(session, msgType, msgData) {
       break;
 
     case 'BAD': {
-      const rawRoom = msgData.trim();
+      const rawRoom = mipUnescape(msgData).trim();
       // Extract room vnum if present (MIP appends ~12345 to room name)
       const vnumMatch = rawRoom.match(/~(\d+)\s*$/);
       // Clear the vnum when this room doesn't report one (e.g. Mahjongg) — otherwise the
@@ -6541,7 +6710,24 @@ function parseMipMessage(session, msgType, msgData) {
     }
 
     case 'DDD':
-      mipStats.exits = msgData.replace(/~/g, ', ');
+      // One exit per field; some areas send them all in one field with spaces.
+      mipStats.exits = mipFields(msgData.replace(/\r$/, ''))
+        .flatMap(f => f.trim().split(/\s+/)).filter(Boolean).join(', ');
+      // BAH arrives just before the exits on every move into a numbered room. Exits
+      // with no BAH before them = a look, or a room with no number → drop the id so
+      // the map falls back to reckoning instead of trusting a stale number.
+      if (!session._bahSinceDdd) {
+        mipStats.gameRoomId = null;
+        // Exits with no BAH after a move command was sent → we walked into a room with
+        // no number: break the move chain so the next numbered room isn't linked to the
+        // last one. (No move pending → just a look; keep the chain.)
+        if (session._gameMoveQueue && session._gameMoveQueue.length) {
+          session._lastGameRoomId = null;
+          session._gameMoveQueue = [];
+        }
+      } else session._lastGameRoomExits = mipStats.exits;   // exits of the room just entered
+      session._bahEntry = !!session._bahSinceDdd;
+      session._bahSinceDdd = false;
       updated = true;
       // Now both room name (from BAD) and exits (from DDD) are current.
       // Send map context with accurate exit filtering.
@@ -6560,19 +6746,60 @@ function parseMipMessage(session, msgType, msgData) {
       updated = true;
       break;
 
-    case 'BBC':
-      mipStats.hp.label = msgData.trim() || 'HP';
+    case 'BBC': {
+      // 3Scapes mercenary status (24 fields) — NOT an HP label (official spec).
+      // Earlier code wrote this into hp.label; undo that on sessions that have it.
+      const f = mipFields(msgData.replace(/\r$/, ''));
+      mipStats.merc = {
+        hp: parseInt(f[0]) || 0, maxHp: parseInt(f[1]) || 0,
+        stamina: parseInt(f[2]) || 0, maxStamina: parseInt(f[3]) || 0,
+        ap: parseInt(f[4]) || 0, maxAp: parseInt(f[5]) || 0,
+        name: f[6] || '', targetPct: parseInt(f[7]) || 0,
+        following: f[18] === '1', target: f[21] || '', abilities: f[22] || ''
+      };
+      if (mipStats.hp.label && mipStats.hp.label.includes('~')) mipStats.hp.label = 'HP';
+      if (mipStats.sp.label && mipStats.sp.label.includes('~')) mipStats.sp.label = 'SP';
       updated = true;
       break;
+    }
 
     case 'BBD':
-      mipStats.sp.label = msgData.trim() || 'SP';
+      // Defined in the game's code but never sent (official spec). Ignore.
+      break;
+
+    case 'BAH': {
+      // Room number + short description, sent on every move (3K, from 2026-12-24).
+      const f = mipFields(msgData.replace(/\r$/, ''));
+      const id = parseInt(f[0], 10);
+      const short = f.slice(1).join('~').trim();
+      noteGameMove(session, Number.isFinite(id) && id > 0 ? id : null);
+      mipStats.gameRoomId = Number.isFinite(id) && id > 0 ? id : null;
+      if (mipStats.gameRoomId) session._lastGameRoomId = mipStats.gameRoomId;
+      mipStats.roomShort = short;
+      // BAD (the name) only comes on the next heartbeat; BAH comes with the move, so
+      // the map reckons with THIS room's name, not the previous one's.
+      const name = short.replace(/\s*\([^)]*\)?\s*$/, '').trim();
+      if (name) mipStats.room = name;
+      session._bahSinceDdd = true;
+      noteGameRoom(session, mipStats.gameRoomId, short);
       updated = true;
       break;
+    }
+
+    case 'BCA': {
+      // Experience: xp~this level's cost~next level's cost (0 = none)~level.
+      const f = mipFields(msgData.replace(/\r$/, ''));
+      mipStats.xp = {
+        xp: Number(f[0]) || 0, thisLevel: Number(f[1]) || 0,
+        nextLevel: Number(f[2]) || 0, level: parseInt(f[3]) || 0
+      };
+      updated = true;
+      break;
+    }
 
     case 'BAB': // Tells
       {
-        const parts = msgData.split('~');
+        const parts = mipFields(msgData);
 
         // Filter out numeric-only BAB data (e.g. ~0~0) — MIP tell counter, not a real tell
         if (parts[0] === '' && parts.length >= 3 && /^\d+$/.test(parts[1]) && parts.slice(2).every(p => /^\d*$/.test(p))) {
@@ -6640,7 +6867,7 @@ function parseMipMessage(session, msgType, msgData) {
 
     case 'CAA': // Chat channels
       {
-        const parts = msgData.split('~');
+        const parts = mipFields(msgData);
         if (parts[0] === 'ptell' && (
           (msgData.includes('Divvy of') && msgData.includes('coins called by')) ||
           msgData.includes('divvy called by') ||
@@ -6761,7 +6988,7 @@ function parseMipMessage(session, msgType, msgData) {
  */
 function parseFFFStats(session, data) {
   const mipStats = session.mipStats;
-  const parts = data.split('~');
+  const parts = mipFields(data);
   let i = 0;
 
   while (i < parts.length) {
@@ -7425,18 +7652,20 @@ function processLine(session, line) {
   // MUD init can send multiple MIP messages concatenated in one TCP chunk:
   //   #K%59828039BAD...#K%59828007DDDjump#K%59828095FFFA~2705~...
   // Must loop through ALL matches, not just the first.
-  if (/%\d{5}\d{3}[A-Z]{3}/.test(line)) {
+  if (/%\d{5}\d{3,}[A-Z]{3}/.test(line)) {
     if (session.mipEnabled) {
-      const mipRegex = /%(\d{5})(\d{3})([A-Z]{3})/g;
+      // Length = 3+ digits, counting BYTES of code + data (see mipDataEnd).
+      const mipRegex = /%(\d{5})(\d{3,})([A-Z]{3})/g;
       let mipMatch;
       while ((mipMatch = mipRegex.exec(line)) !== null) {
         const len = parseInt(mipMatch[2], 10);
         const msgType = mipMatch[3];
         const dataStart = mipMatch.index + mipMatch[0].length;
-        const msgData = line.substring(dataStart, dataStart + len);
+        const dataEnd = mipDataEnd(line, dataStart, len);
+        const msgData = line.substring(dataStart, dataEnd);
         parseMipMessage(session, msgType, msgData);
         // Advance past the data portion so we don't re-match inside it
-        mipRegex.lastIndex = dataStart + len;
+        mipRegex.lastIndex = dataEnd;
       }
     }
     return;
@@ -7444,19 +7673,19 @@ function processLine(session, line) {
 
   // Early MIP filter for before mipId is set
   if (!session.mipId) {
-    const pureEarlyMipPattern = /^%?\d{5}\d{3}[A-Z]{3}/;
+    const pureEarlyMipPattern = /^%?\d{5}\d{3,}[A-Z]{3}/;
     if (pureEarlyMipPattern.test(line.trim())) {
       return;
     }
 
-    const embeddedMipPattern = /%(\d{5})(\d{3})([A-Z]{3})/g;
+    const embeddedMipPattern = /%(\d{5})(\d{3,})([A-Z]{3})/g;
     let strippedLine = line;
     let match;
     while ((match = embeddedMipPattern.exec(line)) !== null) {
       const mipLength = parseInt(match[2], 10);
       const fullMatch = match[0];
       const dataStart = match.index + fullMatch.length;
-      const mipData = line.substring(dataStart, dataStart + mipLength);
+      const mipData = line.substring(dataStart, mipDataEnd(line, dataStart, mipLength));
       const toRemove = fullMatch + mipData;
       strippedLine = strippedLine.replace(toRemove, '');
     }
@@ -7465,12 +7694,12 @@ function processLine(session, line) {
       if (!line.trim()) return;
     }
 
-    const embeddedKPattern = /#K%(\d{5})(\d{3})([A-Z]{3})/g;
+    const embeddedKPattern = /#K%(\d{5})(\d{3,})([A-Z]{3})/g;
     while ((match = embeddedKPattern.exec(line)) !== null) {
       const mipLength = parseInt(match[2], 10);
       const fullMatch = match[0];
       const dataStart = match.index + fullMatch.length;
-      const mipData = line.substring(dataStart, dataStart + mipLength);
+      const mipData = line.substring(dataStart, mipDataEnd(line, dataStart, mipLength));
       const toRemove = fullMatch + mipData;
       strippedLine = strippedLine.replace(toRemove, '');
     }
@@ -7505,19 +7734,20 @@ function processLine(session, line) {
       return;
     }
 
-    const mipPattern = new RegExp(`#K%${session.mipId}(\\d{3})(\\w{3})`);
+    const mipPattern = new RegExp(`#K%${session.mipId}(\\d{3,})([A-Z]{3})`);
     const match = line.match(mipPattern);
     if (match) {
       const mipLength = parseInt(match[1], 10);
       const msgType = match[2];
       const mipStart = match.index;
-      const dataStart = mipStart + 3 + 5 + 3 + 3;
-      const msgData = line.substring(dataStart, dataStart + mipLength);
+      const dataStart = mipStart + match[0].length;
+      const dataEnd = mipDataEnd(line, dataStart, mipLength);
+      const msgData = line.substring(dataStart, dataEnd);
 
       parseMipMessage(session, msgType, msgData);
 
       const beforeMip = line.substring(0, mipStart);
-      const afterMip = line.substring(dataStart + mipLength);
+      const afterMip = line.substring(dataEnd);
       let displayText = beforeMip + afterMip;
       displayText = displayText.replace(/^\]\s*/, '');
 
@@ -7535,19 +7765,20 @@ function processLine(session, line) {
       return;
     }
 
-    const altMipPattern = new RegExp(`%${session.mipId}(\\d{3})([A-Z]{3})`);
+    const altMipPattern = new RegExp(`%${session.mipId}(\\d{3,})([A-Z]{3})`);
     const altMatch = line.match(altMipPattern);
     if (altMatch) {
       const mipLength = parseInt(altMatch[1], 10);
       const msgType = altMatch[2];
       const mipStart = altMatch.index;
-      const dataStart = mipStart + 1 + 5 + 3 + 3;
-      const msgData = line.substring(dataStart, dataStart + mipLength);
+      const dataStart = mipStart + altMatch[0].length;
+      const altEnd = mipDataEnd(line, dataStart, mipLength);
+      const msgData = line.substring(dataStart, altEnd);
 
       parseMipMessage(session, msgType, msgData);
 
       const beforeMip = line.substring(0, mipStart);
-      const afterMip = line.substring(dataStart + mipLength);
+      const afterMip = line.substring(altEnd);
       const displayText = beforeMip + afterMip;
 
       if (displayText.trim()) {
@@ -7564,8 +7795,8 @@ function processLine(session, line) {
       return;
     }
 
-    const rawMipPattern = new RegExp(`^%?${session.mipId}\\d{3}[A-Z]{3}`);
-    const genericMipPattern = /^%?\d{5}\d{3}[A-Z]{3}/;
+    const rawMipPattern = new RegExp(`^%?${session.mipId}\\d{3,}[A-Z]{3}`);
+    const genericMipPattern = /^%?\d{5}\d{3,}[A-Z]{3}/;
     if (rawMipPattern.test(line) || genericMipPattern.test(line)) {
       return;
     }
@@ -7583,7 +7814,7 @@ function processLine(session, line) {
     if (/^[A-Z\d]*(?:~[A-Z]~[\d]*)+$/.test(strippedMip)) return;
   }
 
-  if (/%\d{5}\d{3}[A-Z]{3}/.test(line)) {
+  if (/%\d{5}\d{3,}[A-Z]{3}/.test(line)) {
     return;
   }
 
@@ -8627,6 +8858,7 @@ wss.on('connection', (ws, req) => {
           session._mapReckonVnum = v;
           session._mapCandidates = null;   // manual placement is authoritative — stop narrowing
           session._moveQueue = [];         // drop any pending moves; we're authoritatively here now
+          if (session.mipStats && session.mipStats.gameRoomId) learnGameRoom(session, session.mipStats.gameRoomId, v, true);
           sendMapContext(session, v, true);
           break;
         }

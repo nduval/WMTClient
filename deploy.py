@@ -795,6 +795,8 @@ def run_test_suites(only_scripts=None):
         # Signed auth ticket, phase 1 (2026-12-24): app.php signs the page identity,
         # the server verifies + logs AUTH_TICKET and still accepts everyone.
         ('AuthTicket', 'test_auth_ticket.js'),
+        # MIP per the official spec + game room numbers (BAH) → map binding (2026-12-24).
+        ('MipSpec', 'test_mip_spec.js'),
     ]
 
     # Relevant-subset gate: run only the suites for what changed (client/PHP-only

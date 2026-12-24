@@ -6,6 +6,16 @@ Technical details about MIP, TCP packet handling, ANSI colors, and telnet protoc
 
 MIP is 3k.org's protocol for sending game stats (HP, SP, room, exits, etc.) to clients.
 
+> **Official reference (read first): https://3k.org/resources/mip-reference/index.php** (published ~2026-12-24).
+> Where this file disagrees with it, the official page wins. Brought in line 2026-12-24 (gate suite `MipSpec`):
+> length field is 3+ digits and counts BYTES of code+data (`mipDataEnd`; U+FFFD from a raw Latin-1 byte = 1);
+> fields are split at `~` then `^^` → `~` (`mipFields`); BBC = 3Scapes mercenary (`mipStats.merc`), BBD unused;
+> 231 BCA → `mipStats.xp`; DDD fields are also split at spaces; 218 BAH → `mipStats.gameRoomId` + room name.
+> **BAH started arriving 2026-12-24 ~20:40Z** (zero before) and comes on every move, just before DDD. Its ids are
+> NOT the map DB's vnums: they're learned into `wmt.db` table `map_game_rooms` (see architecture/map notes).
+> Still open: we register as `3klient <id>~~PortalWMT…`; the spec says one `~` and that names starting `Po` lose
+> some item commands (we get HAB but zero HAA — possibly that). Needs a live test before changing.
+
 ### Registration Format (CRITICAL)
 
 The 3klient registration command format is **very sensitive**:
@@ -58,9 +68,11 @@ The length field is critical - MIP data can be embedded mid-line, so we must ext
 | Type | Description |
 |------|-------------|
 | **FFF** | Composite stats (A=HP cur, B=HP max, C=SP cur, D=SP max, E/F=GP1, G/H=GP2, I/J=guild lines, K=enemy name, L=enemy %, N=round) |
-| **BAD** | Room name |
+| **BAD** | Room name (heartbeat, only when it changes) |
+| **BAH** | Game room number + short desc, every move (since 2026-12-24) |
+| **BCA** | XP: xp~this level~next level~level |
 | **DDD** | Exits (tilde-separated) |
-| **BBA/BBB/BBC/BBD** | Labels for GP1/GP2/HP/SP |
+| **BBA/BBB** | Labels for GP1/GP2 (BBC = 3Scapes mercenary, BBD unused — per official ref) |
 | **AAC** | Time until reboot |
 | **AAF** | Server uptime |
 | **BAB** | Tells (2-way comms) |

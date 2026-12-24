@@ -156,8 +156,8 @@ class MockMudSession {
     }
 
     sendMipFrame(code, payload) {
-        // Real-3K MIP framing: #K%<mipId><NNN><CODE><payload>  (NNN = 3 + len(payload))
-        const nnn = String(3 + payload.length).padStart(3, '0');
+        // Real-3K MIP framing: #K%<mipId><NNN><CODE><payload>  (NNN = BYTES of code + payload)
+        const nnn = String(3 + Buffer.byteLength(payload, 'utf8')).padStart(3, '0');
         this.send(`#K%${this.mipId}${nnn}${code}${payload}\r\n`);
     }
 
@@ -342,6 +342,12 @@ class MockMudSession {
             case '__lag':
                 this.lagMs = parseInt(parts[1]) || 1000;
                 this.sendLine(`${ANSI.yellow}[Test] Next command will be delayed ${this.lagMs}ms${ANSI.reset}`);
+                break;
+
+            case '__miphex':
+                // Test hook: write these exact bytes (hex) to the client — lets a test
+                // build real MIP frames (byte lengths, raw Latin-1 bytes, no linefeeds).
+                if (!this.socket.destroyed) this.socket.write(Buffer.from(parts[1] || '', 'hex'));
                 break;
 
             case '__setmip':

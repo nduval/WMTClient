@@ -70,7 +70,7 @@ function assert(cond, msg) {
 // We use mipId='99999' and 3-digit length zero-padded.
 function emitMipCaa(speaker, body, channel = 'mage', display = 'Mage') {
   const data = `${channel}~${display}~${speaker}~${body}`;
-  const len = String(Buffer.byteLength(data, 'utf8')).padStart(3, '0');
+  const len = String(3 + Buffer.byteLength(data, 'utf8')).padStart(3, '0');   // length = code + data bytes (official spec)
   if (len.length !== 3) throw new Error(`MIP data too long (${len})`);
   send('command', { command: `__emit %99999${len}CAA${data}` });
 }
