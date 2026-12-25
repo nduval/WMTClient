@@ -454,6 +454,8 @@ function auditLog(string $activity, string $account, string $character, string $
     // Heavier server logs (auth.log/security.csv/security_scan.log) — pruned WEEKLY,
     // marker-gated, so this is a cheap no-op on all but the first call each week.
     pruneServerLogsWeekly();
+    // Dead PHP session files (data/sessions) — daily, marker-gated, time-boxed.
+    pruneSessionFilesDaily();
 }
 
 /**
@@ -604,6 +606,51 @@ function pruneServerLogsWeekly(): void {
     pruneLogByAgeStream($dir . '/auth.log', 30, false);            // very verbose; 30 days
     pruneLogByAgeStream($dir . '/security.csv', 90, true);         // security events; 90 days
     pruneLogByAgeStream($dir . '/security_scan.log', 30, false);   // scan heartbeat; 30 days
+}
+
+/**
+ * Delete dead PHP session files, once per day (marker-gated, like the log prunes).
+ *
+ * Sessions live in data/sessions (initSession) so IONOS's /tmp cleaner can't cut them
+ * short, but PHP's own GC never runs there either: by 2026-12-24 the folder held
+ * 30,153 files going back to 2026-02-16. A live session can't be older than this
+ * cutoff: an authenticated request rewrites its file at least hourly
+ * (refreshSessionCookie stamps _cookie_issued_at), and the browser cookie expires
+ * SESSION_LIFETIME after the last refresh. So a file untouched for SESSION_LIFETIME
+ * plus a day belongs to a cookie that no longer exists. Time-boxed so the first run
+ * (tens of thousands of files) can't stall the request that triggers it; whatever's
+ * left goes the next day.
+ */
+function pruneSessionFilesDaily(): void {
+    $logDir = __DIR__ . '/../data/logs';
+    $marker = $logDir . '/.sessions_prune_day';
+    $day = date('Y-m-d');
+    if (@file_get_contents($marker) === $day) return;
+    @file_put_contents($marker, $day, LOCK_EX);            // claim the day first (avoid a herd)
+
+    $sessDir = (defined('DATA_PATH') ? DATA_PATH : __DIR__ . '/../data') . '/sessions';
+    $dh = @opendir($sessDir);
+    if (!$dh) return;
+    $lifetime = defined('SESSION_LIFETIME') ? SESSION_LIFETIME : 86400 * 7;
+    $cutoff = time() - $lifetime - 86400;
+    $current = session_status() === PHP_SESSION_ACTIVE ? 'sess_' . session_id() : '';
+    $deadline = microtime(true) + 3.0;
+    $deleted = 0; $seen = 0;
+    while (($f = readdir($dh)) !== false) {
+        if ((++$seen & 255) === 0 && microtime(true) > $deadline) break;
+        if (strncmp($f, 'sess_', 5) !== 0 || $f === $current) continue;
+        $path = $sessDir . '/' . $f;
+        $mt = @filemtime($path);
+        if ($mt !== false && $mt < $cutoff && @unlink($path)) $deleted++;
+    }
+    closedir($dh);
+    if ($deleted) {
+        $msg = "session files PRUNED: $deleted older than " . date('c', $cutoff);
+        // auditLog's callers don't always load auth.php (api/audit_log.php only does
+        // for a userId lookup), so fall back to writing the auth.log line directly.
+        if (function_exists('authLog')) authLog($msg);
+        else @file_put_contents($logDir . '/auth.log', '[' . date('Y-m-d H:i:s') . "] $msg\n", FILE_APPEND | LOCK_EX);
+    }
 }
 
 /**

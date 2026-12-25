@@ -571,7 +571,7 @@ CLIENT_SUITE_SCRIPTS = {
 }
 # Suites that exercise PHP (PhpLogin boots php -S over includes/+config/+api;
 # ScriptBackup is a pure PHP CLI test of functions.php). Relevant to a PHP change.
-PHP_SUITE_SCRIPTS = {'test_php_login.js', 'test_script_backup.php', 'test_discord_webhook_url.php', 'test_read_over_socket.js', 'test_auth_ticket.js'}
+PHP_SUITE_SCRIPTS = {'test_php_login.js', 'test_script_backup.php', 'test_discord_webhook_url.php', 'test_read_over_socket.js', 'test_auth_ticket.js', 'test_session_prune.js'}
 
 
 def relevant_test_scripts(files):
@@ -797,6 +797,8 @@ def run_test_suites(only_scripts=None):
         ('AuthTicket', 'test_auth_ticket.js'),
         # MIP per the official spec + game room numbers (BAH) → map binding (2026-12-24).
         ('MipSpec', 'test_mip_spec.js'),
+        # Daily prune of dead PHP session files in data/sessions (2026-12-24).
+        ('SessionPrune', 'test_session_prune.js'),
     ]
 
     # Relevant-subset gate: run only the suites for what changed (client/PHP-only
